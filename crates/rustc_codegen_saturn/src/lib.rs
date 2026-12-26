@@ -6,6 +6,8 @@
 extern crate rustc_abi;
 extern crate rustc_attr_ir;
 extern crate rustc_codegen_ssa;
+extern crate rustc_data_structures;
+extern crate rustc_hir;
 extern crate rustc_index;
 extern crate rustc_interface;
 extern crate rustc_metadata;
@@ -18,8 +20,11 @@ extern crate rustc_driver as _;
 
 mod abi;
 mod codegen;
+mod data;
 mod emit;
 mod function;
+mod intrinsic;
+mod place;
 
 use std::any::Any;
 

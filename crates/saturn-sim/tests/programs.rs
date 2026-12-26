@@ -68,6 +68,10 @@ fn right_shifts_set_the_sticky_bit() {
     assert_eq!((reg(&cpu, Reg::A), cpu.hst), (3, 0));
     let cpu = run(" ASR W\n RTN", |cpu| cpu.regs[0] = 0x16).unwrap();
     assert_eq!((reg(&cpu, Reg::A), cpu.hst), (1, 2));
+    // The bit stays set until it is cleared.
+    let source = " ASRB\n ?SB=0\n RTNYES\n SB=0\n ?SB=0\n RTNYES\n A=0 A\n RTN";
+    let cpu = run(source, |cpu| cpu.regs[0] = 3).unwrap();
+    assert_eq!((reg(&cpu, Reg::A), cpu.hst), (1, 0));
 }
 
 #[test]

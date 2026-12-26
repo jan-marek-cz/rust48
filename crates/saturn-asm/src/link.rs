@@ -18,15 +18,23 @@ enum Item<'a> {
     Inst(Inst),
     /// The offset after a test; `None` is RTNYES.
     Yes(Option<&'a str>),
-    /// A branch or constant that refers to a label or symbol.
-    Ref(&'a str, &'a str),
+    /// A branch or constant that refers to a label or symbol, plus an offset
+    /// in nibbles.
+    Ref(&'a str, &'a str, u32),
+    Data(Vec<u8>),
+    Zeros(u32),
+    /// A 32-bit byte address, as Rust pointers are: symbol, and offset in bytes.
+    Pointer(&'a str, u32),
 }
 
+/// A function or a data object.
 struct Function<'a> {
     name: &'a str,
-    /// Which source it is from. Local functions are only visible there.
+    /// Which unit it is from. Local symbols are only visible there.
     source: usize,
     global: bool,
+    /// In nibbles.
+    align: u32,
     items: Vec<(usize, Item<'a>)>,
     unsupported: Option<&'a str>,
 }
@@ -68,8 +76,10 @@ impl<'a> Scope<'a> {
 /// address `origin` on.
 pub fn link(sources: &[&str], entries: &[&str], origin: u32) -> Result<Program, String> {
     let mut functions = Vec::new();
-    for (index, source) in sources.iter().enumerate() {
-        parse(index, source, &mut functions)?;
+    let mut unit = 0;
+    for source in sources {
+        unit += 1;
+        parse(&mut unit, source, &mut functions)?;
     }
     let scope = Scope::new(&functions)?;
 
@@ -108,8 +118,7 @@ pub fn link(sources: &[&str], entries: &[&str], origin: u32) -> Result<Program, 
     let mut addresses = HashMap::new();
     let mut address = origin;
     for &index in &chosen {
-        // Function pointers hold byte addresses, so functions start on one.
-        address += address % 2;
+        address = address.next_multiple_of(functions[index].align);
         addresses.insert(index, address);
         address += functions[index]
             .items
@@ -140,7 +149,7 @@ pub fn link(sources: &[&str], entries: &[&str], origin: u32) -> Result<Program, 
 }
 
 fn parse<'a>(
-    source_index: usize,
+    unit: &mut usize,
     source: &'a str,
     functions: &mut Vec<Function<'a>>,
 ) -> Result<(), String> {
@@ -160,11 +169,17 @@ fn parse<'a>(
             ));
         }
         after_test = false;
+        if word == ".unit" {
+            *unit += 1;
+            continue;
+        }
         if matches!(word, ".global" | ".local") {
             functions.push(Function {
                 name: rest,
-                source: source_index,
+                source: *unit,
                 global: word == ".global",
+                // Function pointers hold byte addresses.
+                align: 2,
                 items: vec![],
                 unsupported: None,
             });
@@ -172,16 +187,30 @@ fn parse<'a>(
         }
         let function = functions
             .last_mut()
-            .filter(|f| f.source == source_index && f.unsupported.is_none())
+            .filter(|f| f.source == *unit && f.unsupported.is_none())
             .ok_or_else(|| format!("line {number}: code outside of a function"))?;
         if word == ".unsupported" {
             function.unsupported = Some(rest);
+            continue;
+        }
+        let bad = || format!("line {number}: bad operand: {line}");
+        if word == ".align" {
+            let bytes = rest.parse().ok().filter(|n: &u32| n.is_power_of_two());
+            function.align = 2 * bytes.ok_or_else(bad)?;
             continue;
         }
         let item = if let Some(label) = line.strip_suffix(':') {
             Item::Label(label)
         } else if is_yes {
             Item::Yes((word == "GOYES").then_some(rest))
+        } else if word == "NIBHEX" {
+            let digits = rest.chars().map(|c| c.to_digit(16).map(|d| d as u8));
+            Item::Data(digits.collect::<Option<_>>().ok_or_else(bad)?)
+        } else if word == "BSS" {
+            Item::Zeros(rest.parse().map_err(|_| bad())?)
+        } else if word == ".pointer" {
+            let (symbol, offset) = split_offset(rest);
+            Item::Pointer(symbol, offset)
         } else {
             match parse_inst(line) {
                 Ok(inst) => {
@@ -190,7 +219,8 @@ fn parse<'a>(
                 }
                 // Not a plain instruction: perhaps one with a symbol operand.
                 Err(_) if !rest.is_empty() && reference(word, 0, 0).is_ok() => {
-                    Item::Ref(word, rest)
+                    let (symbol, offset) = split_offset(rest);
+                    Item::Ref(word, symbol, offset)
                 }
                 Err(e) => return Err(format!("line {number}: {e}")),
             }
@@ -201,6 +231,14 @@ fn parse<'a>(
         return Err("a test is the last line of the source".into());
     }
     Ok(())
+}
+
+/// Splits `symbol+123`.
+fn split_offset(text: &str) -> (&str, u32) {
+    let split = text
+        .rsplit_once('+')
+        .and_then(|(name, n)| Some((name, n.parse().ok()?)));
+    split.unwrap_or((text, 0))
 }
 
 /// Builds the instruction `mnemonic` at address `at` that refers to `to`.
@@ -231,8 +269,8 @@ impl<'a> Item<'a> {
     fn target(&self) -> Option<&'a str> {
         match self {
             Item::Yes(target) => *target,
-            Item::Ref(_, target) => Some(target),
-            Item::Label(_) | Item::Inst(_) => None,
+            Item::Ref(_, target, _) | Item::Pointer(target, _) => Some(target),
+            Item::Label(_) | Item::Inst(_) | Item::Data(_) | Item::Zeros(_) => None,
         }
     }
 
@@ -241,7 +279,10 @@ impl<'a> Item<'a> {
             Item::Label(_) => 0,
             Item::Inst(inst) => inst.encode().len() as u32,
             Item::Yes(_) => 2,
-            Item::Ref(mnemonic, _) => reference(mnemonic, 0, 0)?.encode().len() as u32,
+            Item::Data(data) => data.len() as u32,
+            Item::Zeros(n) => *n,
+            Item::Pointer(..) => 8,
+            Item::Ref(mnemonic, ..) => reference(mnemonic, 0, 0)?.encode().len() as u32,
         })
     }
 }
@@ -296,12 +337,19 @@ impl Function<'_> {
                     };
                     out.extend([offset as u8 & 0xF, (offset >> 4) as u8 & 0xF]);
                 }
-                Item::Ref(mnemonic, target) => {
-                    out.extend(
-                        reference(mnemonic, at, find(target))
-                            .map_err(context)?
-                            .encode(),
-                    );
+                Item::Ref(mnemonic, target, offset) => {
+                    let to = find(target) + offset;
+                    out.extend(reference(mnemonic, at, to).map_err(context)?.encode());
+                }
+                Item::Data(data) => out.extend(data),
+                Item::Zeros(n) => out.resize(out.len() + *n as usize, 0),
+                Item::Pointer(target, offset) => {
+                    let to = find(target);
+                    if to % 2 != 0 {
+                        return Err(context(format!("{target} is not at a byte address")));
+                    }
+                    let to = to / 2 + offset;
+                    out.extend((0..8).map(|i| (to >> (4 * i)) as u8 & 0xF));
                 }
             }
         }

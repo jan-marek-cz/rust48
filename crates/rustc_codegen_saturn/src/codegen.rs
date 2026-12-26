@@ -3,6 +3,7 @@
 use std::fmt::Write;
 use std::fs;
 
+use crate::data::Data;
 use crate::function;
 use rustc_attr_ir::Linkage;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, ModuleKind};
@@ -26,17 +27,18 @@ fn codegen_units(tcx: TyCtxt<'_>) -> CompiledModules {
     let modules = units
         .iter()
         .map(|unit| {
-            let mut asm = String::new();
-            for (item, data) in unit.items_in_deterministic_order(tcx) {
+            let mut asm = String::from(".unit\n");
+            let mut data = Data::new(tcx);
+            for (item, info) in unit.items_in_deterministic_order(tcx) {
                 let symbol = item.symbol_name(tcx).name;
                 let result = match item {
-                    MonoItem::Fn(instance) => function::lower(tcx, instance),
-                    MonoItem::Static(_) => Err("statics".to_owned()),
+                    MonoItem::Fn(instance) => function::lower(tcx, instance, &mut data),
+                    MonoItem::Static(def_id) => data.static_item(def_id),
                     MonoItem::GlobalAsm(_) => Err("global_asm!".to_owned()),
                 };
                 writeln!(asm, "* {item}").unwrap();
                 // Inlined functions repeat in every unit that uses them.
-                let internal = data.linkage == Linkage::Internal;
+                let internal = info.linkage == Linkage::Internal;
                 let scope = if internal { ".local" } else { ".global" };
                 writeln!(asm, "{scope} {symbol}").unwrap();
                 match result {
@@ -46,6 +48,7 @@ fn codegen_units(tcx: TyCtxt<'_>) -> CompiledModules {
                     Err(what) => writeln!(asm, ".unsupported {what}").unwrap(),
                 }
             }
+            data.finish(&mut asm);
             combined.push_str(&asm);
             let name = unit.name().to_string();
             let path = outputs.temp_path_for_cgu(OutputType::Object, &name);

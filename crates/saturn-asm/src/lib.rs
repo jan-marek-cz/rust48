@@ -10,7 +10,17 @@
 //! label:                    local to the enclosing function
 //!  ?A=C W
 //!  GOYES label
-//!  LC(5) name               constants may be symbols
+//!  LC(5) name+2             constants may be symbols, plus nibbles
+//! .unit                     starts a new source, as far as `.local` goes
+//! ```
+//!
+//! Data objects also start with `.global` or `.local`, and contain:
+//!
+//! ```text
+//! .align 4                  in bytes; the default is 1
+//!  NIBHEX 1234              nibbles, lowest address first
+//!  BSS 100                  zero nibbles
+//!  .pointer name+4          a 32-bit byte address, plus bytes
 //! ```
 
 mod archive;

@@ -8,11 +8,7 @@ use saturn_asm::{Field, Inst, parse_inst};
 /// Documented, but deliberately not implemented yet.
 fn left_out(mnemonic: &str) -> bool {
     let contains = ["+CON", "-CON", ".F", "BIT=", "=HEX", "BUSC"];
-    contains.iter().any(|s| mnemonic.contains(s))
-        || [
-            "?HS=0", "?MP=0", "?SB=0", "?SR=0", "?XM=0", "NOP3", "NOP4", "NOP5",
-        ]
-        .contains(&mnemonic)
+    contains.iter().any(|s| mnemonic.contains(s)) || ["NOP3", "NOP4", "NOP5"].contains(&mnemonic)
 }
 
 fn to_hex(nibs: &[u8]) -> String {

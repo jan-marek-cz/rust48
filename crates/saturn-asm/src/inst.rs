@@ -137,6 +137,8 @@ pub enum Inst {
     TestP(u8),
     /// `?P#`
     TestNotP(u8),
+    /// `?HS=0`: whether all hardware status bits of the mask are clear.
+    TestHstClear(u8),
     /// `?ST=0`
     TestStClear(u8),
     /// `?ST=1`
@@ -362,7 +364,7 @@ impl Inst {
         use Inst::*;
         matches!(
             self,
-            Test(..) | TestP(_) | TestNotP(_) | TestStClear(_) | TestStSet(_)
+            Test(..) | TestHstClear(_) | TestP(_) | TestNotP(_) | TestStClear(_) | TestStSet(_)
         )
     }
 
@@ -420,6 +422,7 @@ impl Inst {
                 }
                 out.push(low);
             }
+            TestHstClear(n) => out.extend([0x8, 0x3, n]),
             TestStClear(n) => out.extend([0x8, 0x6, n]),
             TestStSet(n) => out.extend([0x8, 0x7, n]),
             TestNotP(n) => out.extend([0x8, 0x8, n]),
@@ -561,6 +564,7 @@ impl Inst {
                 _ => return None,
             },
             (8, 2) => (ClearHst(at(2)?), 3),
+            (8, 3) => (TestHstClear(at(2)?), 3),
             (8, 4) => (ClearSt(at(2)?), 3),
             (8, 5) => (SetSt(at(2)?), 3),
             (8, 6) => (TestStClear(at(2)?), 3),
@@ -593,7 +597,7 @@ impl Inst {
             Alu(_, Field::A) => 7,
             Alu(_, f) => 3 + width(f),
             Test(_, f) => width(f) + if taken { 13 } else { 6 },
-            TestP(_) | TestNotP(_) => {
+            TestP(_) | TestNotP(_) | TestHstClear(_) => {
                 if taken {
                     13
                 } else {
@@ -648,7 +652,8 @@ impl Inst {
         let alu = alu.flat_map(|op| Field::ALL.map(|f| Inst::Alu(op, f)));
         let tests = TESTS.into_iter().flatten();
         let tests = tests.flat_map(|c| Field::ALL.map(|f| Inst::Test(c, f)));
-        fixed.chain(alu).chain(tests)
+        let status = [1, 2, 4, 8].map(Inst::TestHstClear);
+        fixed.chain(alu).chain(tests).chain(status)
     }
 }
 
@@ -712,6 +717,11 @@ impl fmt::Display for Inst {
             Test(cond, field) => write!(f, "{cond} {field:?}"),
             TestP(n) => write!(f, "?P= {n}"),
             TestNotP(n) => write!(f, "?P# {n}"),
+            TestHstClear(1) => f.write_str("?XM=0"),
+            TestHstClear(2) => f.write_str("?SB=0"),
+            TestHstClear(4) => f.write_str("?SR=0"),
+            TestHstClear(8) => f.write_str("?MP=0"),
+            TestHstClear(n) => write!(f, "?HS=0 {n}"),
             TestStClear(n) => write!(f, "?ST=0 {n}"),
             TestStSet(n) => write!(f, "?ST=1 {n}"),
             Load(r, p, size) => write!(f, "{r:?}=DAT{} {size}", *p as u8),

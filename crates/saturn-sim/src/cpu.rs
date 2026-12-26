@@ -332,6 +332,7 @@ impl Cpu {
             }
             Inst::TestP(n) => self.p == n,
             Inst::TestNotP(n) => self.p != n,
+            Inst::TestHstClear(mask) => self.hst & mask == 0,
             Inst::TestStClear(n) => self.st & 1 << n == 0,
             Inst::TestStSet(n) => self.st & 1 << n != 0,
             _ => unreachable!("{inst} is not a test"),

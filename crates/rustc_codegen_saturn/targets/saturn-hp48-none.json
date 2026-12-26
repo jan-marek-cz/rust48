@@ -1,7 +1,7 @@
 {
   "arch": "saturn",
   "crt-objects-fallback": "false",
-  "data-layout": "e-p:32:32-i64:32-n32",
+  "data-layout": "e-p:32:32-i64:32-i128:32-f64:32-f128:32-n32",
   "llvm-target": "saturn-unknown-none",
   "max-atomic-width": 0,
   "os": "none",

@@ -8,7 +8,7 @@
 | 1. Assembler | documented instructions encode and decode | done |
 | 2. Simulator | assembled programs run | done |
 | 3. **Milestone 1** | `add`, then a loop, compiled and run in the simulator | done |
-| 4. Wider Rust | memory, structs, enums, slices, calls into `core` | calls done |
+| 4. Wider Rust | memory, structs, enums, slices, calls into `core` | mostly done |
 | 5. Hardware | a program runs on a real HP 48G+ | not started |
 
 ## Rules
@@ -46,8 +46,23 @@ and nothing is ever silently miscompiled.
 A Rust pointer is 32 bits and holds a **byte** address. Generated code doubles it
 to get a nibble address when loading D0 or D1. 2^20 nibbles are 2^19 bytes, so
 the upper bits are always zero. Everything Rust can point to must start at an
-even nibble address. The linker already aligns functions, because function
-pointers are used the same way.
+even nibble address. The linker aligns functions, because function pointers are
+used the same way.
+
+### Memory
+
+A place is a base (the frame, a pointer stored in the frame, or a symbol), a
+fixed offset, and any number of array indices. Places in the frame are accessed
+through D1, all others through D0. References are computed with 32 bits, but
+addresses for D0 only with the 20 that the CPU has.
+
+Constants and statics are data objects in the same assembly text. Statics are
+part of the program image, so it has to run from RAM. Copies of up to 64 bytes
+are unrolled, larger ones loop.
+
+Bounds checks, overflow checks and the like jump straight to
+`__ferrosat_panic`, without a message. `panic!` goes through `core` to the
+program's `#[panic_handler]`, with message and location.
 
 ### Frames and calls
 
@@ -60,8 +75,8 @@ pointers are used the same way.
   stack pointer, each aligned to 4 bytes. Passing them in registers can come later.
 - Every register may be changed by a call. P must be 0 on entry and return.
 - There is no indirect GOSUB. A call through a pointer is a GOSUB to a `PC=C`.
-- `#[track_caller]` functions do not get the hidden location argument. Only the
-  `caller_location` intrinsic would read it, and that is unsupported.
+- `#[track_caller]` functions get a pointer to the location as a hidden last
+  argument. Closures get the fields of their argument tuple one by one.
 - Nothing checks for stack overflow yet.
 - `extern "C"` means the same convention: the HP 48 has no platform C ABI, and
   rustc panics if asked for one on an unknown architecture (see `abi.rs`).
@@ -111,16 +126,25 @@ between the frame and registers.
 
 ### 4. Wider Rust
 
-- References, places, structs, enums, slices, statics.
-- Done: calls, function pointers, recursion of any depth, and linking against
-  rlibs, including `core`. 734 of the 3,564 functions in its rlib compile.
-- Closures, tail calls, dynamic dispatch, and the intrinsics without a fallback
-  body.
-- `panic!` and the UB checks in `core`, which need references to constants.
-- Multiplication, division, and `memcpy`/`memset`/`memcmp` in a real
-  `compiler_builtins` replacement.
-- Branches are GOLONG and calls GOSUBL, which reach 32K nibbles. Relax them to
-  shorter forms, and use GOVLNG, GOSBVL or trampolines beyond that range.
+- Done: calls, recursion of any depth, function pointers, closures, trait
+  objects, drops, references, structs, enums, arrays, slices, statics, `panic!`,
+  multiplication, division, and linking against rlibs. 3,507 of the 3,564
+  functions in `core`'s rlib compile, `core::fmt` included.
+- Not done: floats, arithmetic on 128-bit integers other than casts and
+  comparisons, checked 64-bit multiplication, `saturating_add` and
+  `saturating_sub`, `swap_bytes`, trait upcasting, tail calls, coroutines, types
+  aligned to more than 4 bytes.
+- A real `compiler_builtins` replacement.
+- **Size.** With `core` at `-Copt-level=2`, a function that indexes arrays takes
+  1 to 3 KB. One that slices with ranges takes 30 KB, because the panic for a bad
+  range formats a message. Formatting numbers and `Debug` output takes 136 KB,
+  which is more than the calculator's RAM. The cheapest remedies are:
+  - Move division, multiplication and copy loops into shared routines.
+  - Avoid returning D1 to the frame base between blocks, and copying locals
+    around: that is where most instructions are.
+  - Give programs a `core` without panic messages.
+- Branches between blocks are GOLONG, which reach 32K nibbles. Shorter forms
+  would save a little.
 
 ### 5. `hp48-rt` and hardware
 

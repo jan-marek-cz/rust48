@@ -9,6 +9,15 @@ macro_rules! operations {
                 sub(a, b) = a - b;
                 neg(a, _b) = (!a) + 1;
                 bits(a, b) = (a & b) ^ (a | !b);
+                multiply(a, b) = a.wrapping_mul(b);
+                divide(a, b) = a / b;
+                remainder(a, b) = a % b;
+                divide_small(a, b) = a / (b >> (<$ty>::BITS - 4)) ^ a % 16 ^ a / 4;
+                count_bits(a, _b) = (a.count_ones() | a.leading_zeros() << 7
+                    | a.trailing_zeros() << 14) as $ty;
+                leading(a, b) = (a >> (b & (<$ty>::BITS as $ty - 1))).leading_zeros() as $ty;
+                trailing(a, b) = (a << (b & (<$ty>::BITS as $ty - 1))).trailing_zeros() as $ty;
+                three_way(a, b) = a.cmp(&b) as i8 as $ty;
                 shl(a, b) = a << (b & (<$ty>::BITS as $ty - 1));
                 shr(a, b) = a >> (b & (<$ty>::BITS as $ty - 1));
                 compare(a, b) = (a == b) as $ty
@@ -40,6 +49,21 @@ macro_rules! operations {
 }
 
 operations!(u8 i8 u16 i16 u32 i32 u64 i64);
+
+/// What does not support 64 bits yet.
+pub mod narrow {
+    macro_rules! narrow {
+        ($($ty:ident)*) => {$(
+            pub mod $ty {
+                operations!(@fns $ty
+                    checked_multiply(a, b) = a * b;
+                    checked_multiply_small(a, b) = (a >> 3) * (b >> (<$ty>::BITS - 5));
+                );
+            }
+        )*};
+    }
+    narrow!(u8 i8 u16 i16 u32 i32);
+}
 
 /// Its frame is too large to be crossed in single steps.
 #[unsafe(no_mangle)]

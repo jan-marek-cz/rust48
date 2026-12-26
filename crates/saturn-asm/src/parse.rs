@@ -113,6 +113,7 @@ pub fn parse_inst(text: &str) -> Result<Inst, String> {
         "ST=0" => Inst::ClearSt(range(0, 15)?),
         "ST=1" => Inst::SetSt(range(0, 15)?),
         "HS=0" => Inst::ClearHst(range(0, 15)?),
+        "?HS=0" => Inst::TestHstClear(range(0, 15)?),
         "?P=" => Inst::TestP(range(0, 15)?),
         "?P#" => Inst::TestNotP(range(0, 15)?),
         "?ST=0" | "?ST#1" => Inst::TestStClear(range(0, 15)?),

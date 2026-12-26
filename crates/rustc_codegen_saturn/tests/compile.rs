@@ -11,10 +11,14 @@ use std::sync::LazyLock;
 use saturn_asm::{Program, Ptr};
 use saturn_sim::{Cpu, Trap};
 
+#[path = "fixtures/abstractions.rs"]
+mod abstractions;
 #[path = "fixtures/calls.rs"]
 mod calls;
 #[path = "fixtures/integers.rs"]
 mod integers;
+#[path = "fixtures/memory.rs"]
+mod memory;
 #[path = "fixtures/milestone1.rs"]
 mod milestone1;
 
@@ -34,6 +38,7 @@ static LIBS: LazyLock<PathBuf> = LazyLock::new(|| {
         .arg("--emit=metadata")
         .arg(fixture("compiler_builtins")));
     run(rustc(&out).arg(fixture("upstream")));
+    run(rustc(&out).arg(fixture("panic_handler")));
     out
 });
 
@@ -86,19 +91,26 @@ fn compile(name: &str, entries: &[&str], overflow_checks: bool) -> Program {
     let asm = std::fs::read_to_string(asm).unwrap();
     let mut entries = entries.to_vec();
     entries.push(PANIC);
-    let core = std::fs::read(LIBS.join("libcore.rlib")).unwrap();
-    let upstream = std::fs::read(LIBS.join("libupstream.rlib")).unwrap();
-    let mut sources = saturn_asm::objects(&core).unwrap();
-    sources.extend(saturn_asm::objects(&upstream).unwrap());
-    sources.extend([&asm, RUNTIME]);
+    let libs = ["core", "upstream", "panic_handler"]
+        .map(|name| std::fs::read(LIBS.join(format!("lib{name}.rlib"))).unwrap());
+    let mut sources = vec![asm.as_str(), RUNTIME];
+    for lib in &libs {
+        sources.extend(saturn_asm::objects(lib).unwrap());
+    }
     saturn_asm::link(&sources, &entries, 0x10000).unwrap()
 }
+
+type Function = (&'static str, fn(u32, u32) -> u32);
 
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Returned(u64),
     Panicked,
 }
+
+/// Where the stack starts, growing down, and where it has to end.
+const STACK: u32 = 0xF0000;
+const STACK_END: u32 = 0xB0000;
 
 struct Machine<'a> {
     program: &'a Program,
@@ -111,13 +123,14 @@ impl<'a> Machine<'a> {
         cpu.load(program);
         // An opcode that does not exist, where RUNTIME jumps on a panic.
         cpu.mem.write(0xFFFF0, 4, 0x08E0);
-        (0x40000..0x80000).for_each(|addr| cpu.mem.set_nibble(addr, 0xA));
+        let end = program.origin + program.nibbles.len() as u32;
+        assert!(end <= STACK_END, "the program overlaps the stack");
+        (STACK_END..STACK).for_each(|addr| cpu.mem.set_nibble(addr, 0xA));
         Machine { program, cpu }
     }
 
     /// Calls a function whose arguments and result all have `bytes` bytes.
     fn call(&mut self, name: &str, args: &[u64], bytes: u64) -> Outcome {
-        const STACK: u32 = 0x80000;
         let cpu = &mut self.cpu;
         // Nothing may depend on what registers and memory held before.
         cpu.regs = [0xDEAD_BEEF_DEAD_BEEF; 4];
@@ -132,7 +145,7 @@ impl<'a> Machine<'a> {
         for (i, arg) in (2..).zip(args) {
             cpu.mem.write(STACK - i * slot, 2 * bytes as u32, *arg);
         }
-        match cpu.call(self.program.symbols[name], 1_000_000) {
+        match cpu.call(self.program.symbols[name], 50_000_000) {
             Ok(()) => {
                 assert_eq!(
                     cpu.ptr(Ptr::D1),
@@ -194,7 +207,7 @@ fn milestone1() {
 /// Checks every operation on one type. The test itself is built with overflow
 /// checks, so the host panics exactly when checked Saturn code should.
 macro_rules! check_type {
-    ($machine:ident, $ty:ident, $unsigned:ident) => {{
+    ($machine:ident, $all:path, $ty:ident, $unsigned:ident) => {{
         let mut random = Random(0x9E37_79B9_7F4A_7C15);
         let edges = [
             0,
@@ -211,7 +224,7 @@ macro_rules! check_type {
         let mut inputs: Vec<($ty, $ty)> =
             edges.iter().flat_map(|a| edges.map(|b| (*a, b))).collect();
         inputs.extend((0..100).map(|_| (random.next() as $ty, random.next() as $ty)));
-        for (name, host) in integers::$ty::ALL {
+        for (name, host) in $all {
             for &(a, b) in &inputs {
                 let expected = match catch_unwind(|| host(a, b)) {
                     Ok(value) => Outcome::Returned(value as $unsigned as u64),
@@ -229,8 +242,8 @@ fn names<T: Debug>(all: &[(&'static str, T)]) -> Vec<&'static str> {
     all.iter().map(|(name, _)| *name).collect()
 }
 
-#[test]
-fn integers_match_the_host() {
+/// Tests run at the same time, so all that expect panics install the same hook.
+fn ignore_expected_panics() {
     std::panic::set_hook(Box::new(|info| {
         // Overflow in the host's version of a fixture is expected.
         if !info
@@ -240,25 +253,42 @@ fn integers_match_the_host() {
             eprintln!("{info}");
         }
     }));
+}
+
+#[test]
+fn integers_match_the_host() {
+    ignore_expected_panics();
     let mut entries = vec!["large_frame"];
     entries.extend(names(integers::u8::ALL));
+    entries.extend(names(integers::narrow::u8::ALL));
     entries.extend(names(integers::i8::ALL));
+    entries.extend(names(integers::narrow::i8::ALL));
     entries.extend(names(integers::u16::ALL));
+    entries.extend(names(integers::narrow::u16::ALL));
     entries.extend(names(integers::i16::ALL));
+    entries.extend(names(integers::narrow::i16::ALL));
     entries.extend(names(integers::u32::ALL));
+    entries.extend(names(integers::narrow::u32::ALL));
     entries.extend(names(integers::i32::ALL));
+    entries.extend(names(integers::narrow::i32::ALL));
     entries.extend(names(integers::u64::ALL));
     entries.extend(names(integers::i64::ALL));
     let program = compile("integers", &entries, true);
     let mut machine = Machine::new(&program);
-    check_type!(machine, u8, u8);
-    check_type!(machine, i8, u8);
-    check_type!(machine, u16, u16);
-    check_type!(machine, i16, u16);
-    check_type!(machine, u32, u32);
-    check_type!(machine, i32, u32);
-    check_type!(machine, u64, u64);
-    check_type!(machine, i64, u64);
+    check_type!(machine, integers::u8::ALL, u8, u8);
+    check_type!(machine, integers::narrow::u8::ALL, u8, u8);
+    check_type!(machine, integers::i8::ALL, i8, u8);
+    check_type!(machine, integers::narrow::i8::ALL, i8, u8);
+    check_type!(machine, integers::u16::ALL, u16, u16);
+    check_type!(machine, integers::narrow::u16::ALL, u16, u16);
+    check_type!(machine, integers::i16::ALL, i16, u16);
+    check_type!(machine, integers::narrow::i16::ALL, i16, u16);
+    check_type!(machine, integers::u32::ALL, u32, u32);
+    check_type!(machine, integers::narrow::u32::ALL, u32, u32);
+    check_type!(machine, integers::i32::ALL, i32, u32);
+    check_type!(machine, integers::narrow::i32::ALL, i32, u32);
+    check_type!(machine, integers::u64::ALL, u64, u64);
+    check_type!(machine, integers::i64::ALL, i64, u64);
 
     let mut random = Random(42);
     for _ in 0..100 {
@@ -273,7 +303,6 @@ fn integers_match_the_host() {
 
 #[test]
 fn calls_match_the_host() {
-    type Function = (&'static str, fn(u32, u32) -> u32);
     let functions: [Function; 6] = [
         ("mixed_sizes", calls::mixed_sizes),
         ("generics", calls::generics),
@@ -320,4 +349,70 @@ fn calls_cross_crates() {
     let result = Machine::new(&program).call("cross", &[3, 5], 4);
     // scale(3, 5) = 3 * 16 + 5 - 1 = 52, and scale(52, 2) = 833.
     assert_eq!(result, Outcome::Returned(833));
+}
+
+/// Compares functions with the host's version, for many inputs.
+fn check_functions(fixture: &str, functions: &[Function]) {
+    ignore_expected_panics();
+    let program = compile(fixture, &names(functions), true);
+    println!("{fixture}: {} bytes", program.nibbles.len() / 2);
+    let mut random = Random(3);
+    let mut inputs = vec![(0, 0), (1, 0), (0, 1), (u32::MAX, 0), (0, u32::MAX), (5, 5)];
+    inputs.extend((0..100).map(|_| (random.next() as u32, random.next() as u32)));
+    // Every function has its own thread and machine. Its statics see the same
+    // calls in the same order as the host's.
+    std::thread::scope(|scope| {
+        for (name, host) in functions {
+            let (program, inputs) = (&program, &inputs);
+            scope.spawn(move || {
+                // Formatting takes millions of cycles.
+                let count = if *name == "formatting" {
+                    26
+                } else {
+                    inputs.len()
+                };
+                let mut machine = Machine::new(program);
+                for &(a, b) in &inputs[..count] {
+                    let expected = match catch_unwind(|| host(a, b)) {
+                        Ok(value) => Outcome::Returned(value.into()),
+                        Err(_) => Outcome::Panicked,
+                    };
+                    let actual = machine.call(name, &[a.into(), b.into()], 4);
+                    assert_eq!(actual, expected, "{name}({a}, {b})");
+                }
+                println!("{name}: {} cycles", machine.cpu.cycles / count as u64);
+            });
+        }
+    });
+}
+
+#[test]
+fn abstractions_match_the_host() {
+    let functions: [Function; 5] = [
+        ("objects", abstractions::objects),
+        ("closures", abstractions::closures),
+        ("drops", abstractions::drops),
+        ("adapters", abstractions::adapters),
+        ("formatting", abstractions::formatting),
+    ];
+    check_functions("abstractions", &functions);
+}
+
+#[test]
+fn memory_matches_the_host() {
+    let functions: [Function; 12] = [
+        ("references", memory::references),
+        ("structs", memory::structs),
+        ("arrays", memory::arrays),
+        ("slices", memory::slices),
+        ("iterators", memory::iterators),
+        ("statics", memory::statics),
+        ("enums", memory::enums),
+        ("raw", memory::raw),
+        ("comparisons", memory::comparisons),
+        ("moves", memory::moves),
+        ("locations", memory::locations),
+        ("panics", memory::panics),
+    ];
+    check_functions("memory", &functions);
 }

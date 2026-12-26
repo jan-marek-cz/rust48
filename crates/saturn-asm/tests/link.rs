@@ -88,3 +88,19 @@ fn reads_archives() {
     assert!(saturn_asm::objects(b"ELF").is_err());
     assert!(saturn_asm::objects(&file.as_bytes()[..file.len() - 1]).is_err());
 }
+
+#[test]
+fn data_objects() {
+    let source = ".global main\n LC(5) table+3\n RTN\n\
+                  .local table\n.align 4\n NIBHEX 1F\n BSS 2\n .pointer main+1";
+    // main is 9 nibbles long, so the table is moved from 0x109 to 0x110.
+    let program = link(&[source], &["main"], 0x100).unwrap();
+    let text: String = program.nibbles.iter().map(|n| format!("{n:X}")).collect();
+    assert_eq!(
+        text,
+        "343110001".to_owned() + "0000000" + "1F" + "00" + "18000000"
+    );
+
+    let units = ".global main\n GOSUBL x\n.local x\n RTN\n.unit\n.local x\n RTN";
+    assert!(link(&[units], &["main"], 0).is_ok());
+}
