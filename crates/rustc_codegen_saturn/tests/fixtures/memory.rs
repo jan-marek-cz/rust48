@@ -391,3 +391,69 @@ pub fn panics(a: u32, b: u32) -> u32 {
     let some = if b % 2 == 0 { Some(a) } else { None };
     some.unwrap()
 }
+
+#[inline(never)]
+fn blend(a: u32, b: u32, c: u32) -> u32 {
+    a.wrapping_mul(31) ^ b.rotate_left(5) ^ c.wrapping_add(7)
+}
+
+#[inline(never)]
+fn four(a: u32, b: u32) -> [u32; 4] {
+    [a ^ 1, b ^ 2, a & b, a | b]
+}
+
+/// Assignments whose value is never used must not overwrite what is in use.
+#[unsafe(no_mangle)]
+#[allow(unused_assignments)]
+pub fn dead_stores(a: u32, b: u32) -> u32 {
+    let mut one = blend(a, b, 1);
+    let mut pair = (blend(b, a, 2), blend(a, a, 3), 0u32);
+    let first = blend(one, pair.0, pair.1);
+    let x = blend(first, a, 4);
+    let y = blend(first, b, 5);
+    let z = blend(x, y, 6);
+    one = a ^ 0x55;
+    pair = (b, a, first);
+    pair.2 = b ^ 0x77;
+    let w = blend(z, x, 8);
+    if w & 1 == 0 {
+        one = blend(x, y, z);
+        pair.1 = one ^ 3;
+    }
+    blend(x ^ first, y, z ^ w)
+}
+
+/// Values that change through a pointer while a register may hold them.
+#[unsafe(no_mangle)]
+pub fn aliases(a: u32, b: u32) -> u32 {
+    let mut x = a;
+    let mut y = [a, b];
+    let p = &raw mut x;
+    let q = (&raw mut y).cast::<u32>();
+    // SAFETY: both point to locals, and nothing else borrows these.
+    unsafe {
+        *p = 1;
+        let before = x;
+        *p = 2;
+        let after = x;
+        *q = before;
+        let old = y[0];
+        *q = 9;
+        let new = y[0];
+        *q.add(1) = x;
+        blend(before * 10 + after, old * 10 + new, y[1])
+    }
+}
+
+/// A large result that is still in use while the next call's arguments are
+/// computed.
+#[unsafe(no_mangle)]
+pub fn overlapping(a: u32, b: u32) -> u32 {
+    let r = four(a, b);
+    let t = r[0] ^ b;
+    let s = r[1].wrapping_add(t);
+    let u = r[2] ^ s ^ r[3];
+    let v = blend(t, s, u);
+    let q = four(v, t);
+    blend(q[3] ^ v, q[2].wrapping_add(q[0]), q[1] ^ q[3])
+}

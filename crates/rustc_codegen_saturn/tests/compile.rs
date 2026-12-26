@@ -389,7 +389,7 @@ fn check_functions(fixture: &str, functions: &[Function]) {
             };
             (a, b, result)
         });
-        (*name, results.collect::<Vec<_>>())
+        (*name, results.collect::<Calls>())
     };
     let expected: Vec<_> = functions.iter().map(expect).collect();
     let entries = names(functions);
@@ -405,8 +405,11 @@ fn check_functions(fixture: &str, functions: &[Function]) {
     });
 }
 
+/// Arguments and what the host did with them.
+type Calls = Vec<(u32, u32, Outcome)>;
+
 /// Every function has its own thread and machine.
-fn check_program(program: &Program, kind: &str, expected: &[(&str, Vec<(u32, u32, Outcome)>)]) {
+fn check_program(program: &Program, kind: &str, expected: &[(&str, Calls)]) {
     std::thread::scope(|scope| {
         for (name, calls) in expected {
             scope.spawn(move || {
@@ -436,7 +439,10 @@ fn abstractions_match_the_host() {
 
 #[test]
 fn memory_matches_the_host() {
-    let functions: [Function; 12] = [
+    let functions: [Function; 15] = [
+        ("dead_stores", memory::dead_stores),
+        ("aliases", memory::aliases),
+        ("overlapping", memory::overlapping),
         ("references", memory::references),
         ("structs", memory::structs),
         ("arrays", memory::arrays),

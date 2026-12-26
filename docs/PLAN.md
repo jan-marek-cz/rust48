@@ -71,10 +71,12 @@ program's `#[panic_handler]`, with message and location.
   RSTK to its frame on entry and puts it back before returning. Rust call depth
   is then limited by RAM only.
 - D1 is the stack pointer and D0 the scratch pointer. The stack grows down.
-- The return value and the arguments are the first slots below the caller's
-  stack pointer, each aligned to 4 bytes. Passing them in registers can come later.
+- From the caller's frame down there are the return value, 4 bytes for the return
+  address, and the arguments, each aligned to 4 bytes. D1 points at the return
+  address's slot at the call and at the return. Passing arguments in registers
+  can come later.
 - Every register may be changed by a call. P must be 0 on entry and return.
-- There is no indirect GOSUB. A call through a pointer is a GOSUB to a `PC=C`.
+- There is no indirect GOSUB. A call through a pointer calls a `PC=C`.
 - `#[track_caller]` functions get a pointer to the location as a hidden last
   argument. Closures get the fields of their argument tuple one by one.
 - Nothing checks for stack overflow yet.
@@ -83,10 +85,24 @@ program's `#[panic_handler]`, with message and location.
 
 ### Code generation
 
-Every MIR local lives in the frame with its rustc layout. Each operation loads
-A and C, computes, and stores the result. It is slow code but simple to verify,
-and the simulator can test it differentially against host Rust. Register
-allocation comes after correctness.
+Each MIR operation loads A and C, computes, and stores the result. What makes the
+code small is leaving out most of that:
+
+- The emitter remembers what A, C and D0 hold, across jumps to blocks that can
+  only be reached from one place. Loading the same thing again takes no code.
+- Locals start out without a frame slot. If a use does not find such a local in a
+  register, the function is generated again with a slot for it.
+- Slots are shared by locals that are never in use at the same time, according to
+  rustc's liveness analysis. Arguments and results of calls are computed in or
+  used from the place that the call has for them, if nothing disturbs them there.
+- Moving D1 is a third of all code. So one round records its moves, and the last
+  one places the slots to make them short.
+- A comparison at the end of a block is a test and a jump, without a `bool`.
+- Loops, division, multiplication and signed overflow checks are routines that
+  all functions share. They call nothing, and need one level of RSTK.
+- The linker picks the shortest form of every jump and call that reaches, and
+  folds functions and constants that are equal. Statics are never folded.
+- Blocks that certainly lead to undefined behavior are treated as unreachable.
 
 Integers up to 64 bits fit one 16-nibble register, so `u32` and `u64` take the
 same path. Values are zero-extended in registers. P is 0 between operations,
@@ -115,9 +131,8 @@ fix the backend, run the tests, and commit all of it together.
 
 ### 3. Milestone 1
 
-Baseline: `sum_to(100)` takes 78,334 cycles without overflow checks and 130,718
-with them, so 780 to 1,300 cycles per iteration. Most of it is moving locals
-between the frame and registers.
+`sum_to(100)` takes 30,017 cycles without overflow checks and 36,517 with them.
+Before the work on code size, that was 78,334 and 130,718.
 
 - Integer locals, constants, `+ - & | ^`, comparisons, shifts, casts, branches.
 - Overflow checks and other panics jump to a trap the simulator reports.
@@ -135,16 +150,22 @@ between the frame and registers.
   `saturating_sub`, `swap_bytes`, trait upcasting, tail calls, coroutines, types
   aligned to more than 4 bytes.
 - A real `compiler_builtins` replacement.
-- **Size.** With `core` at `-Copt-level=2`, a function that indexes arrays takes
-  1 to 3 KB. One that slices with ranges takes 30 KB, because the panic for a bad
-  range formats a message. Formatting numbers and `Debug` output takes 136 KB,
-  which is more than the calculator's RAM. The cheapest remedies are:
-  - Move division, multiplication and copy loops into shared routines.
-  - Avoid returning D1 to the frame base between blocks, and copying locals
-    around: that is where most instructions are.
+- **Size.** In bytes, everything that a function needs included, with `core` and
+  the function at `-Copt-level=2`:
+
+  | Test function | First version | Now |
+  | --- | ---: | ---: |
+  | `references` | 1,502 | 873 |
+  | `enums` | 3,407 | 1,413 |
+  | `adapters` (iterators, closures) | 13,036 | 5,110 |
+  | `slices` (panics with formatted messages) | 29,986 | 10,020 |
+  | `formatting` (numbers and `Debug`) | 136,404 | 42,051 |
+
+  `-Copt-level=s` makes it larger, not smaller. What is left:
+  - A third is still moving D1, and a quarter loads and stores. A real register
+    allocator that also uses R0 to R4 is the next big step.
   - Give programs a `core` without panic messages.
-- Branches between blocks are GOLONG, which reach 32K nibbles. Shorter forms
-  would save a little.
+  - About a sixth of `formatting` is Unicode tables and their lookup.
 
 ### 5. `hp48-rt` and hardware
 
