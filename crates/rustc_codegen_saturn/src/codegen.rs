@@ -3,16 +3,24 @@
 use std::fmt::Write;
 use std::fs;
 
+use crate::function;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, ModuleKind};
 use rustc_middle::mono::MonoItem;
+use rustc_middle::ty::TyCtxt;
 use rustc_middle::ty::print::with_no_trimmed_paths;
-use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_session::config::{OutFileName, OutputFilenames};
 use rustc_session::output::OutputType;
 
 pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
+    // Names go into comments and `.unsupported` reasons. rustc insists that
+    // trimmed ones are only for diagnostics.
+    with_no_trimmed_paths!(codegen_units(tcx))
+}
+
+fn codegen_units(tcx: TyCtxt<'_>) -> CompiledModules {
     let outputs = tcx.output_filenames(());
     let units = tcx.collect_and_partition_mono_items(()).codegen_units;
+    let linking = tcx.sess.opts.output_types.should_link();
     let mut combined = String::new();
     let modules = units
         .iter()
@@ -21,11 +29,11 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
             for (item, _) in unit.items_in_deterministic_order(tcx) {
                 let symbol = item.symbol_name(tcx).name;
                 let result = match item {
-                    MonoItem::Fn(instance) => codegen_fn(tcx, instance),
+                    MonoItem::Fn(instance) => function::lower(tcx, instance),
                     MonoItem::Static(_) => Err("statics".to_owned()),
                     MonoItem::GlobalAsm(_) => Err("global_asm!".to_owned()),
                 };
-                with_no_trimmed_paths!(writeln!(asm, "* {item}")).unwrap();
+                writeln!(asm, "* {item}").unwrap();
                 match result {
                     Ok(body) => write!(asm, ".global {symbol}\n{body}").unwrap(),
                     // Not an error yet: `core` is full of code no program
@@ -36,14 +44,15 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
             combined.push_str(&asm);
             let name = unit.name().to_string();
             let path = outputs.temp_path_for_cgu(OutputType::Object, &name);
-            if let Err(e) = fs::write(&path, asm) {
+            // Linking deletes these files, so only write them if it happens.
+            if linking && let Err(e) = fs::write(&path, asm) {
                 tcx.dcx()
                     .fatal(format!("cannot write {}: {e}", path.display()));
             }
             CompiledModule {
                 name,
                 kind: ModuleKind::Regular,
-                object: Some(path),
+                object: linking.then_some(path),
                 global_asm_object: None,
                 dwarf_object: None,
                 bytecode: None,
@@ -57,10 +66,6 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
         modules,
         allocator_module: None,
     }
-}
-
-fn codegen_fn<'tcx>(_tcx: TyCtxt<'tcx>, _instance: Instance<'tcx>) -> Result<String, String> {
-    Err("function bodies".to_owned())
 }
 
 /// Implements `--emit=obj` and `--emit=asm`, which are the same text here.

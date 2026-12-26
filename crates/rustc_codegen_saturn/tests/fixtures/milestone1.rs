@@ -1,4 +1,5 @@
-#![no_std]
+//! Compiled for Saturn and run in the simulator, and also compiled into the
+//! test itself, so that both results can be compared.
 
 #[unsafe(no_mangle)]
 pub fn add(a: u32, b: u32) -> u32 {

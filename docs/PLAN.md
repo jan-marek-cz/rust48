@@ -5,9 +5,9 @@
 | Phase | Result | State |
 | --- | --- | --- |
 | 0. Foundations | rustc loads the backend and hands it real `no_std` code | done |
-| 1. Assembler | documented instructions encode and decode | waiting for opcode documentation |
-| 2. Simulator | assembled programs run | machine state done, no instructions |
-| 3. **Milestone 1** | `add`, then a loop, compiled and run in the simulator | not started |
+| 1. Assembler | documented instructions encode and decode | done |
+| 2. Simulator | assembled programs run | done |
+| 3. **Milestone 1** | `add`, then a loop, compiled and run in the simulator | done |
 | 4. Wider Rust | memory, structs, enums, slices, calls into `core` | not started |
 | 5. Hardware | a program runs on a real HP 48G+ | not started |
 
@@ -17,7 +17,8 @@
   projects, including emulators.
 - Never commit HP ROM files. Tests must not need one.
 - Never guess an encoding. Each opcode table in `saturn-asm` cites the document
-  and section it came from. An instruction with no source is left out.
+  it came from (see [SOURCES.md](SOURCES.md)). An instruction with no source is
+  left out.
 
 ## Design
 
@@ -45,8 +46,8 @@ and nothing is ever silently miscompiled.
 A Rust pointer is 32 bits and holds a **byte** address. Generated code doubles it
 to get a nibble address when loading D0 or D1. 2^20 nibbles are 2^19 bytes, so
 the upper bits are always zero. Everything Rust can point to must start at an
-even nibble address; the assembler enforces this for data symbols. Function
-pointers are used the same way, so function entry points are aligned too.
+even nibble address. The linker already aligns functions, because function
+pointers are used the same way.
 
 ### Frames and calls
 
@@ -54,9 +55,10 @@ pointers are used the same way, so function entry points are aligned too.
   shared with interrupts, so a non-leaf function moves its return address from
   RSTK to its frame on entry and puts it back before returning. Rust call depth
   is then limited by RAM only.
-- D1 is the stack pointer and D0 the scratch pointer.
-- Arguments and return values are passed in the frame at first. Registers can
-  come later without changing anything but the prologue and call sequences.
+  Only leaf functions compile so far, so this is not implemented yet.
+- D1 is the stack pointer and D0 the scratch pointer. The stack grows down.
+- The return value and the arguments are the first slots below the caller's
+  stack pointer, each aligned to 4 bytes. Passing them in registers can come later.
 - `extern "C"` means the same convention: the HP 48 has no platform C ABI, and
   rustc panics if asked for one on an unknown architecture (see `abi.rs`).
 
@@ -83,6 +85,7 @@ fix the backend, run the tests, and commit all of it together.
 - One `Inst` type shared by backend, assembler and simulator, using HP mnemonics.
 - Encoder and decoder built from one table, so that they cannot disagree.
 - Labels, relative jump ranges, constants, alignment, `.global`, `.unsupported`.
+- Links only reachable functions.
 - Tests: every encoding round-trips, plus examples taken from the documents.
 
 ### 2. `saturn-sim`
@@ -93,6 +96,10 @@ fix the backend, run the tests, and commit all of it together.
 
 ### 3. Milestone 1
 
+Baseline: `sum_to(100)` takes 78,334 cycles without overflow checks and 130,718
+with them, so 780 to 1,300 cycles per iteration. Most of it is moving locals
+between the frame and registers.
+
 - Integer locals, constants, `+ - & | ^`, comparisons, shifts, casts, branches.
 - Overflow checks and other panics jump to a trap the simulator reports.
 - `add(a, b)` and `sum_to(n)` match host Rust over edge cases and random inputs,
@@ -101,10 +108,14 @@ fix the backend, run the tests, and commit all of it together.
 ### 4. Wider Rust
 
 - References, places, structs, enums, slices, statics.
-- Calls, including recursion deeper than 8 levels.
+- Calls, including recursion deeper than 8 levels. Do these first: nearly
+  everything else in `core` depends on them.
 - Multiplication, division, and `memcpy`/`memset`/`memcmp` in a real
   `compiler_builtins` replacement.
-- Codegen for `core`, and linking only what is reachable.
+- Link against `core`: rlibs of it are already built, but the test harness links
+  one crate at a time.
+- Branches are GOLONG (32K nibbles) unless they fall through. Relax them to GOTO
+  and use GOVLNG or trampolines beyond that range.
 
 ### 5. `hp48-rt` and hardware
 

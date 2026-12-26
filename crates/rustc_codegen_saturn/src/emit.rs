@@ -1,0 +1,148 @@
+//! Emits assembly text for one function: frame slots, constants and labels.
+//!
+//! Register use: A and C hold operands, B and D are scratch, R0-R3 are scratch
+//! within one operation, R3 and R4 within one frame access. D1 is the stack
+//! pointer. P is 0 between operations. Values are zero-extended to 64 bits.
+
+use std::fmt::{Display, Write};
+
+/// Offsets beyond this are reached by arithmetic instead of `D1=D1+ 16` steps.
+const MAX_STEPS: i64 = 9;
+
+#[derive(Default)]
+pub struct Emitter {
+    text: String,
+    /// Where D1 currently points, in nibbles from the frame base. Tracking it
+    /// saves returning to the base after every access.
+    cursor: i64,
+    labels: usize,
+}
+
+/// The assembly name of a data register that can access memory.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Reg {
+    A,
+    C,
+}
+
+impl Display for Reg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if *self == Reg::A { "A" } else { "C" })
+    }
+}
+
+impl Emitter {
+    pub fn finish(self) -> String {
+        self.text
+    }
+
+    pub fn op(&mut self, line: impl Display) {
+        writeln!(self.text, " {line}").unwrap();
+    }
+
+    pub fn ops(&mut self, lines: &[&str]) {
+        lines.iter().for_each(|line| self.op(line));
+    }
+
+    pub fn label(&mut self, name: impl Display) {
+        writeln!(self.text, "{name}:").unwrap();
+    }
+
+    pub fn new_label(&mut self) -> String {
+        self.labels += 1;
+        format!(".t{}", self.labels)
+    }
+
+    /// `test`, then a short jump to `label` if it holds.
+    pub fn branch_if(&mut self, test: &str, label: &str) {
+        self.op(test);
+        self.op(format_args!("GOYES {label}"));
+    }
+
+    /// Reserves the frame. A and C are still free here, and in `leave`.
+    pub fn enter(&mut self, nibbles: i64) {
+        self.move_ptr(-nibbles);
+    }
+
+    pub fn leave(&mut self, nibbles: i64) {
+        self.home();
+        self.move_ptr(nibbles);
+    }
+
+    /// Points D1 back at the frame base, as every block boundary expects.
+    pub fn home(&mut self) {
+        self.seek(0);
+    }
+
+    fn seek(&mut self, offset: i64) {
+        self.move_ptr(offset - self.cursor);
+        self.cursor = offset;
+    }
+
+    /// Moves D1, keeping A and C. Destroys carry.
+    fn move_ptr(&mut self, mut delta: i64) {
+        let sign = if delta < 0 { '-' } else { '+' };
+        if delta.abs() > 16 * MAX_STEPS {
+            self.ops(&["R3=A", "R4=C", "AD1EX"]);
+            self.op(format_args!("LC(5) #{:X}", delta.abs()));
+            self.op(format_args!("A=A{sign}C A"));
+            self.ops(&["D1=A", "A=R3", "C=R4"]);
+            return;
+        }
+        while delta != 0 {
+            let step = delta.abs().min(16);
+            self.op(format_args!("D1=D1{sign} {step}"));
+            delta -= step * delta.signum();
+        }
+    }
+
+    /// Loads `bytes` (1 to 8) from the frame, zero-extended. Keeps the other
+    /// register.
+    pub fn load(&mut self, reg: Reg, offset: i64, bytes: u64) {
+        self.seek(offset);
+        if bytes < 8 {
+            self.op(format_args!("{reg}=0 W"));
+        }
+        self.op(format_args!("{reg}=DAT1 {}", 2 * bytes));
+    }
+
+    pub fn store(&mut self, reg: Reg, offset: i64, bytes: u64) {
+        self.seek(offset);
+        self.op(format_args!("DAT1={reg} {}", 2 * bytes));
+    }
+
+    /// Sets C to a constant. Keeps carry.
+    pub fn const_c(&mut self, value: u64) {
+        let nibbles = (64 - value.leading_zeros()).div_ceil(4);
+        if nibbles < 16 {
+            self.op("C=0 W");
+        }
+        if nibbles > 0 {
+            self.op(format_args!("LC({nibbles}) #{value:X}"));
+        }
+    }
+
+    /// `A = A op C` on the low `bytes`, leaving the rest of A alone. Carry says
+    /// whether the unsigned operation overflowed.
+    pub fn narrow(&mut self, op: char, bytes: u64) {
+        self.op(format_args!("P= {}", 2 * bytes - 1));
+        self.op(format_args!("A=A{op}C WP"));
+        self.op("P= 0");
+    }
+
+    /// `A = A ^ C`, destroying B. The CPU has no exclusive or.
+    pub fn xor(&mut self) {
+        self.ops(&["B=A W", "B=B&C W", "A=A!C W", "A=A-B W"]);
+    }
+
+    /// Sets C to 1 if `test` holds, else to 0.
+    pub fn test_to_c(&mut self, test: &str) {
+        let (yes, end) = (self.new_label(), self.new_label());
+        self.branch_if(test, &yes);
+        self.op("C=0 W");
+        self.op(format_args!("GOTO {end}"));
+        self.label(&yes);
+        self.const_c(1);
+        self.label(&end);
+    }
+}
