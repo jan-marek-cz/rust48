@@ -1,6 +1,6 @@
 //! Turns assembly sources into one image that holds only reachable functions.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::{Inst, parse_inst};
 
@@ -24,53 +24,94 @@ enum Item<'a> {
 
 struct Function<'a> {
     name: &'a str,
+    /// Which source it is from. Local functions are only visible there.
+    source: usize,
+    global: bool,
     items: Vec<(usize, Item<'a>)>,
     unsupported: Option<&'a str>,
 }
 
-/// Links everything reachable from `entries`, placed from address `origin` on.
-pub fn link(sources: &[&str], entries: &[&str], origin: u32) -> Result<Program, String> {
-    let mut functions = Vec::new();
-    for source in sources {
-        parse(source, &mut functions)?;
-    }
-    let mut by_name = HashMap::new();
-    for function in &functions {
-        if by_name.insert(function.name, function).is_some() {
-            return Err(format!("duplicate symbol {}", function.name));
+/// All functions by name. Local ones are only found from their own source.
+struct Scope<'a> {
+    global: HashMap<&'a str, usize>,
+    local: HashMap<(usize, &'a str), usize>,
+}
+
+impl<'a> Scope<'a> {
+    fn new(functions: &[Function<'a>]) -> Result<Self, String> {
+        let mut scope = Scope {
+            global: HashMap::new(),
+            local: HashMap::new(),
+        };
+        for (index, function) in functions.iter().enumerate() {
+            let old = if function.global {
+                scope.global.insert(function.name, index)
+            } else {
+                scope.local.insert((function.source, function.name), index)
+            };
+            if old.is_some() {
+                return Err(format!("duplicate symbol {}", function.name));
+            }
         }
+        Ok(scope)
     }
 
-    // Reachability. `chosen` doubles as the work list; keep who asked for what.
-    let mut chosen: Vec<&Function> = Vec::new();
-    let mut wanted: Vec<(&str, &str)> = entries.iter().rev().map(|e| (*e, "the entry")).collect();
-    while let Some((name, from)) = wanted.pop() {
-        if chosen.iter().any(|f| f.name == name) {
+    fn find(&self, source: usize, name: &str) -> Option<usize> {
+        self.local
+            .get(&(source, name))
+            .or_else(|| self.global.get(name))
+            .copied()
+    }
+}
+
+/// Links everything reachable from `entries`, which must be global, placed from
+/// address `origin` on.
+pub fn link(sources: &[&str], entries: &[&str], origin: u32) -> Result<Program, String> {
+    let mut functions = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        parse(index, source, &mut functions)?;
+    }
+    let scope = Scope::new(&functions)?;
+
+    // Reachability, keeping who asked for what for error messages.
+    let mut chosen = Vec::new();
+    let mut seen = HashSet::new();
+    let entry = |name: &&str| {
+        (
+            scope.global.get(*name).copied(),
+            name.to_string(),
+            "the entry",
+        )
+    };
+    let mut wanted: Vec<_> = entries.iter().rev().map(entry).collect();
+    while let Some((index, name, from)) = wanted.pop() {
+        let index =
+            index.ok_or_else(|| format!("undefined symbol {name}, referenced by {from}"))?;
+        if !seen.insert(index) {
             continue;
         }
-        let function = by_name
-            .get(name)
-            .ok_or_else(|| format!("undefined symbol {name}, referenced by {from}"))?;
+        let function = &functions[index];
         if let Some(reason) = function.unsupported {
             return Err(format!(
                 "{name}, referenced by {from}, is not supported: {reason}"
             ));
         }
-        chosen.push(function);
+        chosen.push(index);
         for target in function.items.iter().filter_map(|(_, item)| item.target()) {
             if !function.has_label(target) {
-                wanted.push((target, name));
+                let found = scope.find(function.source, target);
+                wanted.push((found, target.to_owned(), function.name));
             }
         }
     }
 
-    let mut symbols = BTreeMap::new();
+    let mut addresses = HashMap::new();
     let mut address = origin;
-    for function in &chosen {
+    for &index in &chosen {
         // Function pointers hold byte addresses, so functions start on one.
         address += address % 2;
-        symbols.insert(function.name.to_owned(), address);
-        address += function
+        addresses.insert(index, address);
+        address += functions[index]
             .items
             .iter()
             .map(|(_, i)| i.len())
@@ -81,10 +122,16 @@ pub fn link(sources: &[&str], entries: &[&str], origin: u32) -> Result<Program, 
     }
 
     let mut nibbles = Vec::new();
-    for function in &chosen {
-        nibbles.resize((symbols[function.name] - origin) as usize, 0);
-        function.emit(origin, &symbols, &mut nibbles)?;
+    for index in &chosen {
+        let function = &functions[*index];
+        nibbles.resize((addresses[index] - origin) as usize, 0);
+        let find = |name: &str| addresses[&scope.find(function.source, name).expect("reachable")];
+        function.emit(origin, addresses[index], find, &mut nibbles)?;
     }
+    let globals = chosen.iter().filter(|index| functions[**index].global);
+    let symbols = globals
+        .map(|i| (functions[*i].name.to_owned(), addresses[i]))
+        .collect();
     Ok(Program {
         origin,
         nibbles,
@@ -92,7 +139,11 @@ pub fn link(sources: &[&str], entries: &[&str], origin: u32) -> Result<Program, 
     })
 }
 
-fn parse<'a>(source: &'a str, functions: &mut Vec<Function<'a>>) -> Result<(), String> {
+fn parse<'a>(
+    source_index: usize,
+    source: &'a str,
+    functions: &mut Vec<Function<'a>>,
+) -> Result<(), String> {
     let mut after_test = false;
     for (index, line) in source.lines().enumerate() {
         let number = index + 1;
@@ -109,21 +160,22 @@ fn parse<'a>(source: &'a str, functions: &mut Vec<Function<'a>>) -> Result<(), S
             ));
         }
         after_test = false;
-        if word == ".global" {
+        if matches!(word, ".global" | ".local") {
             functions.push(Function {
                 name: rest,
+                source: source_index,
+                global: word == ".global",
                 items: vec![],
                 unsupported: None,
             });
             continue;
         }
+        let function = functions
+            .last_mut()
+            .filter(|f| f.source == source_index && f.unsupported.is_none())
+            .ok_or_else(|| format!("line {number}: code outside of a function"))?;
         if word == ".unsupported" {
-            let (name, reason) = rest.split_once(' ').unwrap_or((rest, "no reason given"));
-            functions.push(Function {
-                name,
-                items: vec![],
-                unsupported: Some(reason),
-            });
+            function.unsupported = Some(rest);
             continue;
         }
         let item = if let Some(label) = line.strip_suffix(':') {
@@ -143,10 +195,6 @@ fn parse<'a>(source: &'a str, functions: &mut Vec<Function<'a>>) -> Result<(), S
                 Err(e) => return Err(format!("line {number}: {e}")),
             }
         };
-        let function = functions
-            .last_mut()
-            .filter(|f| f.unsupported.is_none())
-            .ok_or_else(|| format!("line {number}: code outside of a function"))?;
         function.items.push((number, item));
     }
     if after_test {
@@ -208,11 +256,12 @@ impl Function<'_> {
     fn emit(
         &self,
         origin: u32,
-        symbols: &BTreeMap<String, u32>,
+        start: u32,
+        find_symbol: impl Fn(&str) -> u32,
         out: &mut Vec<u8>,
     ) -> Result<(), String> {
         let mut labels = HashMap::new();
-        let mut address = symbols[self.name];
+        let mut address = start;
         for (line, item) in &self.items {
             if let Item::Label(name) = item
                 && labels.insert(*name, address).is_some()
@@ -224,7 +273,12 @@ impl Function<'_> {
             }
             address += item.len()?;
         }
-        let find = |name: &str| labels.get(name).copied().unwrap_or_else(|| symbols[name]);
+        let find = |name: &str| {
+            labels
+                .get(name)
+                .copied()
+                .unwrap_or_else(|| find_symbol(name))
+        };
         for (line, item) in &self.items {
             let at = origin + out.len() as u32;
             let context = |e| format!("{}: line {line}: {e}", self.name);

@@ -8,7 +8,7 @@
 | 1. Assembler | documented instructions encode and decode | done |
 | 2. Simulator | assembled programs run | done |
 | 3. **Milestone 1** | `add`, then a loop, compiled and run in the simulator | done |
-| 4. Wider Rust | memory, structs, enums, slices, calls into `core` | not started |
+| 4. Wider Rust | memory, structs, enums, slices, calls into `core` | calls done |
 | 5. Hardware | a program runs on a real HP 48G+ | not started |
 
 ## Rules
@@ -36,8 +36,8 @@ relocatable nibble format, and every intermediate result is readable.
 
 ### Unsupported code
 
-When the backend cannot compile a function it writes `.unsupported <symbol>
-<reason>` instead of failing. The linker reports an error only if that symbol is
+When the backend cannot compile a function it writes `.unsupported <reason>` as
+its body instead of failing. The linker reports an error only if that symbol is
 reachable. `core` can therefore be compiled long before all of it is supported,
 and nothing is ever silently miscompiled.
 
@@ -55,10 +55,14 @@ pointers are used the same way.
   shared with interrupts, so a non-leaf function moves its return address from
   RSTK to its frame on entry and puts it back before returning. Rust call depth
   is then limited by RAM only.
-  Only leaf functions compile so far, so this is not implemented yet.
 - D1 is the stack pointer and D0 the scratch pointer. The stack grows down.
 - The return value and the arguments are the first slots below the caller's
   stack pointer, each aligned to 4 bytes. Passing them in registers can come later.
+- Every register may be changed by a call. P must be 0 on entry and return.
+- There is no indirect GOSUB. A call through a pointer is a GOSUB to a `PC=C`.
+- `#[track_caller]` functions do not get the hidden location argument. Only the
+  `caller_location` intrinsic would read it, and that is unsupported.
+- Nothing checks for stack overflow yet.
 - `extern "C"` means the same convention: the HP 48 has no platform C ABI, and
   rustc panics if asked for one on an unknown architecture (see `abi.rs`).
 
@@ -108,21 +112,22 @@ between the frame and registers.
 ### 4. Wider Rust
 
 - References, places, structs, enums, slices, statics.
-- Calls, including recursion deeper than 8 levels. Do these first: nearly
-  everything else in `core` depends on them.
+- Done: calls, function pointers, recursion of any depth, and linking against
+  rlibs, including `core`. 734 of the 3,564 functions in its rlib compile.
+- Closures, tail calls, dynamic dispatch, and the intrinsics without a fallback
+  body.
+- `panic!` and the UB checks in `core`, which need references to constants.
 - Multiplication, division, and `memcpy`/`memset`/`memcmp` in a real
   `compiler_builtins` replacement.
-- Link against `core`: rlibs of it are already built, but the test harness links
-  one crate at a time.
-- Branches are GOLONG (32K nibbles) unless they fall through. Relax them to GOTO
-  and use GOVLNG or trampolines beyond that range.
+- Branches are GOLONG and calls GOSUBL, which reach 32K nibbles. Relax them to
+  shorter forms, and use GOVLNG, GOSBVL or trampolines beyond that range.
 
 ### 5. `hp48-rt` and hardware
 
 - Save and restore the RPL registers, set up the Rust stack in memory obtained
   from the system, and keep interrupts working.
 - Emit a transferable HP 48 binary with a relocation strategy: the system moves
-  objects, and code addresses are absolute.
+  objects, while constants with function addresses are absolute.
 - Check in an emulator with the user's own ROM, then on an HP 48G+.
 
 ## Risks

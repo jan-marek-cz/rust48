@@ -4,14 +4,20 @@
 //! the return value is right below the caller's stack pointer, followed by the
 //! arguments and the other locals, so that a caller can find the first two
 //! without knowing anything else about the function.
+//!
+//! `#[track_caller]` functions do not get the hidden location argument. Only the
+//! `caller_location` intrinsic would read it, and that is not supported.
 
+use rustc_abi::ExternAbi;
 use rustc_index::IndexVec;
 use rustc_middle::mir::{
     AssertKind, BasicBlock, BinOp, Body, CastKind, Local, NonDivergingIntrinsic, Operand, Place,
     PlaceElem, Rvalue, Statement, StatementKind, Terminator, TerminatorKind, UnOp,
 };
+use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::layout::TyAndLayout;
-use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
+use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt};
+use rustc_span::{Span, Spanned};
 
 use crate::emit::{Emitter, Reg};
 
@@ -20,6 +26,9 @@ const PANIC: &str = "__ferrosat_panic";
 
 /// Frame slots start on this boundary, in bytes.
 const SLOT_ALIGN: u64 = 4;
+
+/// Room for a return address at the bottom of the frame, in nibbles.
+const RETURN_SLOT: i64 = 2 * SLOT_ALIGN as i64;
 
 /// Why something cannot be compiled yet.
 type Result<T> = std::result::Result<T, String>;
@@ -31,6 +40,8 @@ struct Lowering<'tcx> {
     /// Nibble offsets from the frame base.
     slots: IndexVec<Local, i64>,
     frame: i64,
+    /// Whether the function calls others, and so has a return address slot.
+    calls: bool,
     out: Emitter,
 }
 
@@ -64,23 +75,23 @@ pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<String
         body,
         slots: IndexVec::new(),
         frame: 0,
+        calls: body.basic_blocks.iter().any(|block| {
+            let end = &block.terminator.kind;
+            !block.is_cleanup && matches!(end, TerminatorKind::Call { .. })
+        }),
         out: Emitter::default(),
     };
 
-    let mut depths = IndexVec::<Local, u64>::new();
+    let mut depths = IndexVec::<Local, i64>::new();
     let mut depth = 0;
     for decl in &body.local_decls {
-        let layout = fx.layout(fx.mono(decl.ty))?;
-        if !layout.is_sized() || layout.align.bytes() > SLOT_ALIGN {
-            return Err(format!("a local of type {}", layout.ty));
-        }
-        depth += layout.size.bytes().next_multiple_of(SLOT_ALIGN);
+        depth += fx.slot_size(fx.mono(decl.ty))?;
         depths.push(depth);
     }
-    fx.frame = 2 * depth as i64;
-    fx.slots = depths.iter().map(|d| fx.frame - 2 * *d as i64).collect();
+    fx.frame = depth + if fx.calls { RETURN_SLOT } else { 0 };
+    fx.slots = depths.iter().map(|depth| fx.frame - depth).collect();
 
-    fx.out.enter(fx.frame);
+    fx.out.enter(fx.frame, fx.calls);
     // Panics abort, so cleanup blocks are never reached.
     let mut blocks = body
         .basic_blocks
@@ -117,6 +128,15 @@ impl<'tcx> Lowering<'tcx> {
     fn layout(&self, ty: Ty<'tcx>) -> Result<TyAndLayout<'tcx>> {
         let layout = self.tcx.layout_of(self.typing_env().as_query_input(ty));
         layout.map_err(|_| format!("the layout of {ty}"))
+    }
+
+    /// The nibbles a local, argument or return value takes up in a frame.
+    fn slot_size(&self, ty: Ty<'tcx>) -> Result<i64> {
+        let layout = self.layout(ty)?;
+        if !layout.is_sized() || layout.align.bytes() > SLOT_ALIGN {
+            return Err(format!("a local of type {ty}"));
+        }
+        Ok(2 * layout.size.bytes().next_multiple_of(SLOT_ALIGN) as i64)
     }
 
     fn int(&self, ty: Ty<'tcx>) -> Result<Int> {
@@ -249,6 +269,33 @@ impl<'tcx> Lowering<'tcx> {
                 }
                 Reg::A
             }
+            Rvalue::Cast(
+                CastKind::PointerCoercion(PointerCoercion::ReifyFnPointer(_), _),
+                operand,
+                _,
+            ) => {
+                let ty = self.operand_ty(operand);
+                let ty::FnDef(def_id, args) = ty.kind() else {
+                    return Err(format!("a function pointer to {ty}"));
+                };
+                let env = self.typing_env();
+                let args = args.no_bound_vars().ok_or("higher-ranked generics")?;
+                let function = Instance::resolve_for_fn_ptr(self.tcx, env, def_id, args)
+                    .ok_or("an unresolved function")?;
+                self.out.op("C=0 W");
+                self.out.op(format_args!(
+                    "LC(5) {}",
+                    self.tcx.symbol_name(function).name
+                ));
+                // Pointers hold byte addresses.
+                self.out.op("CSRB");
+                Reg::C
+            }
+            Rvalue::Cast(
+                CastKind::PointerCoercion(PointerCoercion::UnsafeFnPointer, _),
+                operand,
+                _,
+            ) => return self.copy(&dest, operand),
             Rvalue::Cast(kind, ..) => return Err(format!("{kind:?} casts")),
             Rvalue::Ref(..) | Rvalue::RawPtr(..) => return Err("references".into()),
             Rvalue::Aggregate(..) | Rvalue::Repeat(..) => return Err("aggregates".into()),
@@ -265,17 +312,15 @@ impl<'tcx> Lowering<'tcx> {
             return Ok(());
         }
         let (Operand::Copy(place) | Operand::Move(place)) = operand else {
-            self.int(dest.layout.ty)?;
+            let ty = dest.layout.ty;
+            self.int(ty)
+                .map_err(|_| format!("a constant of type {ty}"))?;
             self.load(Reg::C, operand)?;
             self.out.store(Reg::C, dest.offset, bytes);
             return Ok(());
         };
         let from = self.place(*place)?.offset;
-        for start in (0..bytes).step_by(8) {
-            let size = (bytes - start).min(8);
-            self.out.load(Reg::A, from + 2 * start as i64, size);
-            self.out.store(Reg::A, dest.offset + 2 * start as i64, size);
-        }
+        self.out.copy(from, dest.offset, bytes);
         Ok(())
     }
 
@@ -406,6 +451,72 @@ impl<'tcx> Lowering<'tcx> {
         self.out.op("A=R0");
     }
 
+    fn call(
+        &mut self,
+        func: &Operand<'tcx>,
+        args: &[Spanned<Operand<'tcx>>],
+        dest: Place<'tcx>,
+        span: Span,
+    ) -> Result<()> {
+        let ty = self.operand_ty(func);
+        let sig = ty.fn_sig(self.tcx);
+        if sig.abi() == ExternAbi::RustCall {
+            return Err("closure calls".into());
+        }
+        if sig.c_variadic() {
+            return Err("variadic calls".into());
+        }
+        // `None` means an indirect call.
+        let callee = match ty.kind() {
+            ty::FnDef(def_id, args) => {
+                let args = args.no_bound_vars().ok_or("higher-ranked generics")?;
+                let env = self.typing_env();
+                let instance = Instance::expect_resolve(self.tcx, env, def_id, args, span);
+                match instance.def {
+                    InstanceKind::Virtual(..) => return Err("dynamic dispatch".into()),
+                    InstanceKind::LlvmIntrinsic(_) => return Err("LLVM intrinsics".into()),
+                    InstanceKind::Intrinsic(def_id) => {
+                        if self.tcx.is_intrinsic_that_must_be_overridden(def_id) {
+                            let name = self.tcx.item_name(def_id);
+                            return Err(format!("the {name} intrinsic"));
+                        }
+                        // The others have a body to fall back to.
+                        Some(Instance::new_raw(def_id, instance.args))
+                    }
+                    InstanceKind::Item(_) | InstanceKind::Shim(_) => Some(instance),
+                }
+            }
+            _ => None,
+        };
+
+        // Fill the callee's first slots, which are right below our own frame.
+        let dest = self.place(dest)?;
+        let mut offset = -self.slot_size(dest.layout.ty)?;
+        let result = offset;
+        for arg in args {
+            let ty = self.operand_ty(&arg.node);
+            offset -= self.slot_size(ty)?;
+            self.copy(
+                &Slot {
+                    offset,
+                    layout: self.layout(ty)?,
+                },
+                &arg.node,
+            )?;
+        }
+        if let Some(callee) = callee {
+            self.out.home();
+            self.out
+                .op(format_args!("GOSUBL {}", self.tcx.symbol_name(callee).name));
+        } else {
+            self.load(Reg::C, func)?;
+            self.out.home();
+            self.out.call_c();
+        }
+        self.out.copy(result, dest.offset, dest.layout.size.bytes());
+        Ok(())
+    }
+
     fn goto(&mut self, target: BasicBlock, next: Option<BasicBlock>) {
         if Some(target) != next {
             self.out.op(format_args!("GOLONG {}", label(target)));
@@ -420,8 +531,7 @@ impl<'tcx> Lowering<'tcx> {
                 self.goto(*target, next);
             }
             TerminatorKind::Return => {
-                self.out.leave(self.frame);
-                self.out.op("RTN");
+                self.out.leave(self.frame, self.calls);
             }
             TerminatorKind::Unreachable => self.out.op(format_args!("GOLONG {PANIC}")),
             TerminatorKind::SwitchInt { discr, targets } => {
@@ -460,9 +570,21 @@ impl<'tcx> Lowering<'tcx> {
                 self.out.label(&ok);
                 self.goto(*target, next);
             }
-            TerminatorKind::Call { .. } | TerminatorKind::TailCall { .. } => {
-                return Err("calls".into());
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target,
+                fn_span,
+                ..
+            } => {
+                self.call(func, args, *destination, *fn_span)?;
+                self.out.home();
+                if let Some(target) = target {
+                    self.goto(*target, next);
+                }
             }
+            TerminatorKind::TailCall { .. } => return Err("tail calls".into()),
             TerminatorKind::Drop { .. } => return Err("drops".into()),
             TerminatorKind::InlineAsm { .. } => return Err("inline assembly".into()),
             other => return Err(format!("the {} terminator", other.name())),

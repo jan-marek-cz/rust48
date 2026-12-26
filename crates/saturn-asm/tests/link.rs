@@ -28,7 +28,7 @@ fn offsets_follow_the_manual() {
 
 #[test]
 fn links_only_what_is_reachable() {
-    let source = ".global unused\n GOLONG missing\n.unsupported bad floats\n\
+    let source = ".global unused\n GOLONG missing\n.global bad\n.unsupported floats\n\
                   .global main\n P= 1\n GOSUBL callee\n RTN\n.global callee\n RTN";
     let program = link(&[source], &["main"], 0x100).unwrap();
     let names: Vec<_> = program
@@ -42,7 +42,7 @@ fn links_only_what_is_reachable() {
 #[test]
 fn reports_errors() {
     let error = |source| hex(source).unwrap_err();
-    let bad = ".global main\n GOLONG f\n.unsupported f floats are hard";
+    let bad = ".global main\n GOLONG f\n.global f\n.unsupported floats are hard";
     assert_eq!(
         error(bad),
         "f, referenced by main, is not supported: floats are hard"
@@ -52,4 +52,39 @@ fn reports_errors() {
     assert!(error(".global main\n ?A=0 W\n RTN").contains("must be used together"));
     let far = format!(".global main\n GOC end\n{}end:\n", " RTN\n".repeat(80));
     assert!(error(&far).contains("out of range"));
+}
+
+#[test]
+fn local_symbols_belong_to_one_source() {
+    let main = ".global main\n GOSUBL helper\n GOSUBL other\n RTN\n.local helper\n P= 1\n RTN";
+    let other = ".global other\n GOSUBL helper\n RTN\n.local helper\n P= 2\n RTN";
+    let program = link(&[main, other], &["main"], 0).unwrap();
+    assert_eq!(program.symbols.len(), 2);
+    let text: String = program.nibbles.iter().map(|n| format!("{n:X}")).collect();
+    assert!(text.contains("2101") && text.contains("2201"), "{text}");
+
+    let error = link(&[" .global main\n GOSUBL helper", other], &["main"], 0).unwrap_err();
+    assert_eq!(error, "undefined symbol helper, referenced by main");
+    assert_eq!(
+        link(&[main, main], &["main"], 0).unwrap_err(),
+        "duplicate symbol main"
+    );
+}
+
+#[test]
+fn reads_archives() {
+    let header = |name: &str, size: usize| {
+        format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n", 0, 0, 0, 644)
+    };
+    let names = "a.long.member.name.rcgu.o/\n";
+    let mut file = format!("!<arch>\n{}{names}\n", header("//", names.len()));
+    file += &format!("{}meta\n\n", header("lib.rmeta/", 5));
+    file += &format!("{}* long", header("/0", 6));
+    file += &format!("{}* short", header("b.rcgu.o/", 7));
+    assert_eq!(
+        saturn_asm::objects(file.as_bytes()).unwrap(),
+        ["* long", "* short"]
+    );
+    assert!(saturn_asm::objects(b"ELF").is_err());
+    assert!(saturn_asm::objects(&file.as_bytes()[..file.len() - 1]).is_err());
 }

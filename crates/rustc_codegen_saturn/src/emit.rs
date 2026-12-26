@@ -59,14 +59,45 @@ impl Emitter {
         self.op(format_args!("GOYES {label}"));
     }
 
-    /// Reserves the frame. A and C are still free here, and in `leave`.
-    pub fn enter(&mut self, nibbles: i64) {
+    /// Reserves the frame. If the function makes calls, it also moves the return
+    /// address from the hardware stack to the bottom of the frame: that stack
+    /// has only 8 levels, and interrupts need some of them.
+    pub fn enter(&mut self, nibbles: i64, calls: bool) {
         self.move_ptr(-nibbles);
+        if calls {
+            self.ops(&["C=RSTK", "DAT1=C A"]);
+        }
     }
 
-    pub fn leave(&mut self, nibbles: i64) {
+    /// Undoes `enter` and returns.
+    pub fn leave(&mut self, nibbles: i64, calls: bool) {
         self.home();
+        if calls {
+            self.ops(&["C=DAT1 A", "RSTK=C"]);
+        }
         self.move_ptr(nibbles);
+        self.op("RTN");
+    }
+
+    /// Calls the function whose byte address is in C. There is no indirect
+    /// GOSUB, so call a jump instead.
+    pub fn call_c(&mut self) {
+        let (jump, over) = (self.new_label(), self.new_label());
+        self.op("C=C+C A");
+        self.op(format_args!("GOSUB {jump}"));
+        self.op(format_args!("GOTO {over}"));
+        self.label(&jump);
+        self.op("PC=C");
+        self.label(&over);
+    }
+
+    /// Copies between frame offsets that do not overlap.
+    pub fn copy(&mut self, from: i64, to: i64, bytes: u64) {
+        for start in (0..bytes).step_by(8) {
+            let size = (bytes - start).min(8);
+            self.load(Reg::A, from + 2 * start as i64, size);
+            self.store(Reg::A, to + 2 * start as i64, size);
+        }
     }
 
     /// Points D1 back at the frame base, as every block boundary expects.

@@ -11,6 +11,8 @@ use std::sync::LazyLock;
 use saturn_asm::{Program, Ptr};
 use saturn_sim::{Cpu, Trap};
 
+#[path = "fixtures/calls.rs"]
+mod calls;
 #[path = "fixtures/integers.rs"]
 mod integers;
 #[path = "fixtures/milestone1.rs"]
@@ -20,7 +22,7 @@ const PANIC: &str = "__ferrosat_panic";
 /// Stops the simulator with an illegal instruction (0E8x).
 const RUNTIME: &str = ".global __ferrosat_panic\n GOVLNG #FFFF0";
 
-/// A directory with `core` and `compiler_builtins`, compiled by this backend.
+/// A directory with `core` and the other libraries, compiled by this backend.
 static LIBS: LazyLock<PathBuf> = LazyLock::new(|| {
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let sysroot = run(Command::new("rustc").args(["--print", "sysroot"]));
@@ -31,6 +33,7 @@ static LIBS: LazyLock<PathBuf> = LazyLock::new(|| {
     run(rustc(&out)
         .arg("--emit=metadata")
         .arg(fixture("compiler_builtins")));
+    run(rustc(&out).arg(fixture("upstream")));
     out
 });
 
@@ -49,13 +52,18 @@ fn rustc(dir: &Path) -> Command {
         .expect("backend dylib not found");
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("targets/saturn-hp48-none.json");
     let mut cmd = Command::new("rustc");
-    cmd.args(["-Zunstable-options", "--edition=2024", "--crate-type=rlib"])
-        .arg(format!("-Zcodegen-backend={}", backend.display()))
-        .arg("--target")
-        .arg(target)
-        .arg("-L")
-        .arg(dir)
-        .current_dir(dir);
+    cmd.args([
+        "-Zunstable-options",
+        "-Zthreads=4",
+        "--edition=2024",
+        "--crate-type=rlib",
+    ])
+    .arg(format!("-Zcodegen-backend={}", backend.display()))
+    .arg("--target")
+    .arg(target)
+    .arg("-L")
+    .arg(dir)
+    .current_dir(dir);
     cmd
 }
 
@@ -78,7 +86,12 @@ fn compile(name: &str, entries: &[&str], overflow_checks: bool) -> Program {
     let asm = std::fs::read_to_string(asm).unwrap();
     let mut entries = entries.to_vec();
     entries.push(PANIC);
-    saturn_asm::link(&[&asm, RUNTIME], &entries, 0x10000).unwrap()
+    let core = std::fs::read(LIBS.join("libcore.rlib")).unwrap();
+    let upstream = std::fs::read(LIBS.join("libupstream.rlib")).unwrap();
+    let mut sources = saturn_asm::objects(&core).unwrap();
+    sources.extend(saturn_asm::objects(&upstream).unwrap());
+    sources.extend([&asm, RUNTIME]);
+    saturn_asm::link(&sources, &entries, 0x10000).unwrap()
 }
 
 #[derive(Debug, PartialEq)]
@@ -98,6 +111,7 @@ impl<'a> Machine<'a> {
         cpu.load(program);
         // An opcode that does not exist, where RUNTIME jumps on a panic.
         cpu.mem.write(0xFFFF0, 4, 0x08E0);
+        (0x40000..0x80000).for_each(|addr| cpu.mem.set_nibble(addr, 0xA));
         Machine { program, cpu }
     }
 
@@ -255,4 +269,55 @@ fn integers_match_the_host() {
             expected
         );
     }
+}
+
+#[test]
+fn calls_match_the_host() {
+    type Function = (&'static str, fn(u32, u32) -> u32);
+    let functions: [Function; 6] = [
+        ("mixed_sizes", calls::mixed_sizes),
+        ("generics", calls::generics),
+        ("pointers", calls::pointers),
+        ("from_core", calls::from_core),
+        ("large_caller", calls::large_caller),
+        ("mutual", |a, b| calls::mutual(a % 40, b % 40)),
+    ];
+    let mut entries = names(&functions);
+    entries.extend(["depth", "fibonacci"]);
+    let program = compile("calls", &entries, true);
+    let mut machine = Machine::new(&program);
+    let mut check = |name, host: fn(u32, u32) -> u32, a: u32, b: u32| {
+        let expected = Outcome::Returned(host(a, b).into());
+        assert_eq!(
+            machine.call(name, &[a.into(), b.into()], 4),
+            expected,
+            "{name}({a}, {b})"
+        );
+    };
+
+    let mut random = Random(7);
+    let mut inputs = vec![(0, 0), (1, 0), (0, 1), (u32::MAX, 0), (0, u32::MAX), (5, 5)];
+    inputs.extend((0..100).map(|_| (random.next() as u32, random.next() as u32)));
+    for (name, host) in functions {
+        for &(a, b) in &inputs {
+            let (a, b) = if name == "mutual" {
+                (a % 40, b % 40)
+            } else {
+                (a, b)
+            };
+            check(name, host, a, b);
+        }
+    }
+    for n in [0, 1, 7, 8, 9, 200] {
+        check("depth", calls::depth, n, 5);
+    }
+    check("fibonacci", calls::fibonacci, 10, 0);
+}
+
+#[test]
+fn calls_cross_crates() {
+    let program = compile("downstream", &["cross"], true);
+    let result = Machine::new(&program).call("cross", &[3, 5], 4);
+    // scale(3, 5) = 3 * 16 + 5 - 1 = 52, and scale(52, 2) = 833.
+    assert_eq!(result, Outcome::Returned(833));
 }

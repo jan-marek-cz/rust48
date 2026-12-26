@@ -13,9 +13,12 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
-# The simulator runs in tests; unoptimized it dominates their run time.
+# These run millions of steps in tests. Overflow checks stay on.
 [profile.dev.package.saturn-asm]
 opt-level = 2
 
 [profile.dev.package.saturn-sim]
 opt-level = 2
+
+[profile.dev.package.rustc_codegen_saturn]
+opt-level = 1

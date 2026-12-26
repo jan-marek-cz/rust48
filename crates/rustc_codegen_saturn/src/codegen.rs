@@ -4,6 +4,7 @@ use std::fmt::Write;
 use std::fs;
 
 use crate::function;
+use rustc_attr_ir::Linkage;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, ModuleKind};
 use rustc_middle::mono::MonoItem;
 use rustc_middle::ty::TyCtxt;
@@ -26,7 +27,7 @@ fn codegen_units(tcx: TyCtxt<'_>) -> CompiledModules {
         .iter()
         .map(|unit| {
             let mut asm = String::new();
-            for (item, _) in unit.items_in_deterministic_order(tcx) {
+            for (item, data) in unit.items_in_deterministic_order(tcx) {
                 let symbol = item.symbol_name(tcx).name;
                 let result = match item {
                     MonoItem::Fn(instance) => function::lower(tcx, instance),
@@ -34,11 +35,15 @@ fn codegen_units(tcx: TyCtxt<'_>) -> CompiledModules {
                     MonoItem::GlobalAsm(_) => Err("global_asm!".to_owned()),
                 };
                 writeln!(asm, "* {item}").unwrap();
+                // Inlined functions repeat in every unit that uses them.
+                let internal = data.linkage == Linkage::Internal;
+                let scope = if internal { ".local" } else { ".global" };
+                writeln!(asm, "{scope} {symbol}").unwrap();
                 match result {
-                    Ok(body) => write!(asm, ".global {symbol}\n{body}").unwrap(),
+                    Ok(body) => asm.push_str(&body),
                     // Not an error yet: `core` is full of code no program
                     // reaches. The linker rejects it only if it is referenced.
-                    Err(what) => writeln!(asm, ".unsupported {symbol} {what}").unwrap(),
+                    Err(what) => writeln!(asm, ".unsupported {what}").unwrap(),
                 }
             }
             combined.push_str(&asm);
