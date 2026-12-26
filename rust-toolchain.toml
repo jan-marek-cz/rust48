@@ -1,0 +1,5 @@
+# rustc internals are unstable: bump this date deliberately, never float it.
+[toolchain]
+channel = "nightly-2026-12-20"
+components = ["rustc-dev", "llvm-tools", "rust-src", "rustfmt", "clippy"]
+profile = "minimal"

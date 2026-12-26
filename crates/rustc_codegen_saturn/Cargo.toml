@@ -1,0 +1,16 @@
+[package]
+name = "rustc_codegen_saturn"
+description = "rustc codegen backend for the HP Saturn CPU"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["dylib"]
+# Everything is exercised by tests/, which drives a real rustc.
+test = false
+doctest = false
+
+[package.metadata.rust-analyzer]
+rustc_private = true

@@ -1,0 +1,6 @@
+/target
+# HP ROM images are copyrighted: never commit them.
+*.rom
+*.ROM
+gxrom*
+sxrom*

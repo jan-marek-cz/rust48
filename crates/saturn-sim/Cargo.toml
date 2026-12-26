@@ -1,0 +1,7 @@
+[package]
+name = "saturn-sim"
+description = "HP Saturn CPU simulator for tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true

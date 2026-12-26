@@ -1,0 +1,12 @@
+{
+  "arch": "saturn",
+  "crt-objects-fallback": "false",
+  "data-layout": "e-p:32:32-i64:32-n32",
+  "llvm-target": "saturn-unknown-none",
+  "max-atomic-width": 0,
+  "os": "none",
+  "panic-strategy": "abort",
+  "relocation-model": "static",
+  "target-pointer-width": 32,
+  "vendor": "hp"
+}
