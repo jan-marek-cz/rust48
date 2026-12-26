@@ -504,6 +504,19 @@ impl Emitter {
         }
     }
 
+    /// Copies 8 bytes whose halves are in registers. Returns whether they were.
+    pub fn store_halves(&mut self, from: i64, to: i64, bytes: u64) -> bool {
+        if bytes != 8 {
+            return false;
+        }
+        let (Some(low), Some(high)) = (self.held(from, 4), self.held(from + 8, 4)) else {
+            return false;
+        };
+        self.store(high, to + 8, 4);
+        self.store(low, to, 4);
+        true
+    }
+
     /// Copies values of up to 8 bytes between frame slots: from, to and size.
     /// None may overwrite what another one reads.
     pub fn copy_slots(&mut self, mut copies: Vec<(i64, i64, u64)>) {
@@ -513,11 +526,11 @@ impl Emitter {
             if from == to {
                 return false;
             }
-            let held = self.held(from, bytes);
-            if let Some(reg) = held {
+            if let Some(reg) = self.held(from, bytes) {
                 self.store(reg, to, bytes);
+                return false;
             }
-            held.is_none()
+            !self.store_halves(from, to, bytes)
         });
         let far = |(from, to, _): &(i64, i64, u64)| *to < VIRTUAL && (from - to).abs() > 16;
         let batch = if copies.iter().all(far) { 6 } else { 2 };
@@ -616,10 +629,30 @@ impl Emitter {
     /// `A = A ^ C`, destroying B. The CPU has no exclusive or.
     pub fn xor(&mut self) {
         let width = [Reg::A, Reg::C].map(|r| self.state.regs[r as usize].width);
-        self.call_shared("xor", |out| {
-            out.ops(&["B=A W", "B=B&C W", "A=A!C W", "A=A-B W"]);
-        });
+        self.call_shared("xor", Self::xor_inline);
         self.assume_clean(Reg::A, width[0].max(width[1]));
+    }
+
+    pub fn xor_inline(&mut self) {
+        self.ops(&["B=A W", "B=B&C W", "A=A!C W", "A=A-B W"]);
+    }
+
+    /// Shifts a number of `bytes` bytes in A left by a constant. See `compute`.
+    pub fn shift_left_clean(&mut self, count: u32, bytes: u64) {
+        if !self.clean || matches!(bytes, 1 | 8) || count == 0 {
+            let field = if bytes == 1 { "B" } else { "W" };
+            let width = self.state.regs[Reg::A as usize].width;
+            self.shift_left_by(count, field);
+            if bytes == 1 || count == 0 {
+                self.assume_clean(Reg::A, width.max(bytes));
+            }
+            return;
+        }
+        let width = self.state.regs[Reg::A as usize].width;
+        self.op(format_args!("P= {}", 2 * bytes - 1));
+        self.shift_left_by(count, "WP");
+        self.op("P= 0");
+        self.assume_clean(Reg::A, width.max(bytes));
     }
 
     /// `A = A * C`, destroying B and C.

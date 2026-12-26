@@ -94,13 +94,18 @@ impl<'tcx> Data<'tcx> {
     /// these refer to in turn.
     pub fn finish(mut self, asm: &mut String) {
         for (name, body) in &self.shared {
-            write!(asm, ".shared {name}\n{body}").unwrap();
+            write!(asm, ".shared {name}\n.foldable\n{body}").unwrap();
         }
         while let Some(id) = self.todo.pop() {
             let alloc = self.tcx.global_alloc(id).unwrap_memory();
             writeln!(asm, ".local {}", self.names[&id]).unwrap();
             match self.object(alloc.inner()) {
-                Ok(body) => asm.push_str(&body),
+                Ok(body) => {
+                    if alloc.inner().mutability.is_not() {
+                        asm.push_str(".foldable\n");
+                    }
+                    asm.push_str(&body);
+                }
                 Err(what) => writeln!(asm, ".unsupported {what}").unwrap(),
             }
         }

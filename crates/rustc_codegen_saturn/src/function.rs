@@ -63,6 +63,8 @@ pub struct Lowering<'a, 'tcx> {
     return_slot: i64,
     save: bool,
     live_in: IndexVec<BasicBlock, DenseBitSet<Local>>,
+    /// Blocks that are never reached.
+    impossible: DenseBitSet<BasicBlock>,
     /// Locals that do not matter.
     unused: DenseBitSet<Local>,
     /// Where calls want their arguments and results: locals that are used for
@@ -150,6 +152,7 @@ pub fn lower<'tcx>(
         return_slot: 0,
         save: false,
         live_in: IndexVec::new(),
+        impossible: DenseBitSet::new_empty(body.basic_blocks.len()),
         unused: DenseBitSet::new_empty(body.local_decls.len()),
         wishes: vec![],
         jumps: IndexVec::from_elem(0, &body.basic_blocks),
@@ -159,6 +162,7 @@ pub fn lower<'tcx>(
         out: Emitter::default(),
     };
 
+    fx.find_impossible();
     // Constants can rule out blocks for these generic arguments. What only they
     // use is never compiled, so they must not refer to it.
     let reachable = mono_reachable_as_bitset(body, tcx, instance);
@@ -419,7 +423,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
             let start = self.starts[block].clone().expect("jumped to before");
             self.out.block(label(block), start);
             let data = &body.basic_blocks[block];
-            self.block(data)?;
+            self.block(block, data)?;
             let next = self.successors(data);
             todo.extend(next.into_iter().filter(|next| !done.contains(*next)));
         }
@@ -434,11 +438,53 @@ impl<'tcx> Lowering<'_, 'tcx> {
         has_no_effect(statement, &self.unused)
     }
 
-    /// Whether nothing but undefined behavior leads to a block.
-    fn is_impossible(&self, block: BasicBlock) -> bool {
-        let data = &self.body.basic_blocks[block];
-        data.statements.iter().all(|s| self.is_nop(s))
-            && matches!(data.terminator.kind, TerminatorKind::Unreachable)
+    /// Finds the blocks that certainly lead to undefined behavior, which means
+    /// that they are never reached.
+    fn find_impossible(&mut self) {
+        loop {
+            let mut changed = false;
+            for (block, data) in self.body.basic_blocks.iter_enumerated() {
+                let impossible = match &data.terminator.kind {
+                    TerminatorKind::Unreachable => true,
+                    // Others may not get to their successors.
+                    TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. } => {
+                        let next = self.successors(data);
+                        next.iter().all(|next| self.impossible.contains(*next))
+                    }
+                    _ => false,
+                };
+                changed |= impossible && self.impossible.insert(block);
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// The value that a block's final switch is on, if that is a setting of the
+    /// compiler. rustc leaves these for the backend.
+    fn setting(&self, data: &BasicBlockData<'tcx>) -> Option<u128> {
+        let TerminatorKind::SwitchInt { discr, .. } = &data.terminator.kind else {
+            return None;
+        };
+        let mut value = discr;
+        if let Some(local) = discr.place().and_then(|place| place.as_local()) {
+            // The last assignment before the switch.
+            let assign = data.statements.iter().rev().find_map(|s| match &s.kind {
+                StatementKind::Assign(assign) => Some(assign),
+                _ => None,
+            })?;
+            match &**assign {
+                (dest, Rvalue::Use(operand, _)) if dest.as_local() == Some(local) => {
+                    value = operand;
+                }
+                _ => return None,
+            }
+        }
+        match value {
+            Operand::RuntimeChecks(checks) => Some(checks.value(self.tcx.sess).into()),
+            _ => None,
+        }
     }
 
     /// Where a switch goes: values with their targets, and all other values.
@@ -446,14 +492,17 @@ impl<'tcx> Lowering<'_, 'tcx> {
         let TerminatorKind::SwitchInt { targets, .. } = &data.terminator.kind else {
             unreachable!("not a switch");
         };
+        if let Some(value) = self.setting(data) {
+            return (vec![], Some(targets.target_for_value(value)));
+        }
         let mut known = data.mono_successors(self.tcx, self.instance);
         if let (Some(only), None) = (known.next(), known.next()) {
             return (vec![], Some(only));
         }
         let mut arms: Vec<_> = targets.iter().collect();
-        arms.retain(|(_, target)| !self.is_impossible(*target));
+        arms.retain(|(_, target)| !self.impossible.contains(*target));
         let mut otherwise = Some(targets.otherwise());
-        if self.is_impossible(targets.otherwise()) {
+        if self.impossible.contains(targets.otherwise()) {
             otherwise = arms.pop().map(|(_, target)| target);
         }
         (arms, otherwise)
@@ -475,7 +524,11 @@ impl<'tcx> Lowering<'_, 'tcx> {
         }
     }
 
-    fn block(&mut self, data: &BasicBlockData<'tcx>) -> Result<()> {
+    fn block(&mut self, block: BasicBlock, data: &BasicBlockData<'tcx>) -> Result<()> {
+        if self.impossible.contains(block) {
+            self.panic();
+            return Ok(());
+        }
         let last = data.statements.iter().rposition(|s| !self.is_nop(s));
         for (i, statement) in data.statements.iter().enumerate() {
             if self.is_nop(statement) {
@@ -874,6 +927,18 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 if let Some(offset) = dest.frame_offset() {
                     let first = if len.is_some() { 8 } else { 0 };
                     self.out.prepare_store(offset + first);
+                }
+                if let Some(len) = len
+                    && bytes == 8
+                    && dest.frame_offset().is_some_and(|at| at >= VIRTUAL)
+                {
+                    // Each half in its own register.
+                    self.out.const_c(*len);
+                    self.out.copy_c_to_a();
+                    self.out.put(Reg::A, &dest.part(4, dest.layout), 4);
+                    self.out.symbol_c(symbol, *offset);
+                    self.out.put(Reg::C, dest, 4);
+                    return;
                 }
                 // The length first, because it leaves most of C 0.
                 if let Some(len) = len
@@ -1689,8 +1754,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 self.load(Reg::A, value)?;
                 let width = self.out.is_clean(Reg::A, int.bytes);
                 if left_shift {
-                    (0..count / 4).for_each(|_| self.out.op("ASL W"));
-                    (0..count % 4).for_each(|_| self.out.op("A=A+A W"));
+                    self.out.shift_left_clean(count, int.bytes);
                 } else {
                     self.shift_right_by(count);
                     if width {
@@ -1781,32 +1845,23 @@ impl<'tcx> Lowering<'_, 'tcx> {
 
     /// `A = A op C`, and C = 1 if that overflowed, else 0.
     fn checked(&mut self, op: char, int: Int) {
-        let end = self.out.new_label();
-        if !int.signed {
+        let clean = self.out.is_clean(Reg::A, int.bytes);
+        if int.signed {
+            let name = if op == '+' { "add" } else { "subtract" };
+            self.out
+                .call_shared(&format!("checked_{name}{}", int.bytes), |out| {
+                    checked_signed(out, op, int);
+                });
+            self.out.assume_clean(Reg::C, 1);
+        } else {
+            let end = self.out.new_label();
             self.out.narrow(op, int.bytes);
             self.out.op("C=0 W");
             self.out.carry_to_c(&end);
-            return;
         }
-        // R0 is the result, R1 the left operand. Overflow happened if the left
-        // operand's sign differs from the result's, and the right operand's
-        // sign differs from the result's (+) or the left operand's (-).
-        self.out.op("R1=A");
-        self.out.narrow(op, int.bytes);
-        self.out.op("R0=A");
-        if op == '-' {
-            self.out.op("A=R1");
+        if clean {
+            self.out.assume_clean(Reg::A, int.bytes);
         }
-        self.out.xor();
-        self.out.ops(&["R2=A", "A=R0", "C=R1"]);
-        self.out.xor();
-        self.out.ops(&["C=R2", "A=A&C W"]);
-        self.out.const_c(int.sign_bit());
-        self.out.ops(&["A=A&C W", "C=0 W"]);
-        self.out.branch_if("?A=0 W", &end);
-        self.out.op("LC(1) 1");
-        self.out.label(&end);
-        self.out.op("A=R0");
     }
 
     fn call(
@@ -2142,4 +2197,28 @@ impl<'tcx> Lowering<'_, 'tcx> {
         self.load(Reg::C, operand)?;
         Ok(Reg::C)
     }
+}
+
+/// See `checked`.
+fn checked_signed(out: &mut Emitter, op: char, int: Int) {
+    // R0 is the result, R1 the left operand. Overflow happened if the left
+    // operand's sign differs from the result's, and the right operand's sign
+    // differs from the result's (+) or the left operand's (-).
+    let end = out.new_label();
+    out.op("R1=A");
+    out.narrow(op, int.bytes);
+    out.op("R0=A");
+    if op == '-' {
+        out.op("A=R1");
+    }
+    out.xor_inline();
+    out.ops(&["R2=A", "A=R0", "C=R1"]);
+    out.xor_inline();
+    out.ops(&["C=R2", "A=A&C W"]);
+    out.const_c(int.sign_bit());
+    out.ops(&["A=A&C W", "C=0 W"]);
+    out.branch_if("?A=0 W", &end);
+    out.op("LC(1) 1");
+    out.label(&end);
+    out.op("A=R0");
 }

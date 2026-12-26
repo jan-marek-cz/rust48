@@ -137,3 +137,29 @@ fn shared_symbols_may_repeat() {
     let clash = ".global helper\n RTN";
     assert!(link(&[&main, clash], &["main"], 0).is_err());
 }
+
+#[test]
+fn equal_functions_are_folded_if_allowed() {
+    let link = |first: &str, second: &str| {
+        let source = format!(
+            ".global main\n .call a\n .call b\n RTN\n\
+             .global a\n{first}.global b\n{second}\
+             .local c\n.foldable\n P= 1\n RTN\n.local d\n.foldable\n P= 1\n RTN\n\
+             .local e\n.foldable\n P= 2\n RTN"
+        );
+        let program = link(&[&source], &["main"], 0).unwrap();
+        (
+            program.symbols["a"] == program.symbols["b"],
+            program.nibbles.len(),
+        )
+    };
+    // `c` and `d` are equal, which makes `a` and `b` equal too.
+    let calls = |name| format!(".foldable\n .call {name}\n RTN\n");
+    let (same, folded) = link(&calls("c"), &calls("d"));
+    assert!(same);
+    assert!(!link(&calls("c"), &calls("e")).0);
+    // Variables that happen to start with the same value are not the same.
+    let (same, separate) = link(" BSS 8\n", " BSS 8\n");
+    assert!(!same);
+    assert_eq!((folded, separate), (10 + 6 + 4, 10 + 16));
+}

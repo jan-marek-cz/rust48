@@ -41,6 +41,11 @@ fn codegen_units(tcx: TyCtxt<'_>) -> CompiledModules {
                 let internal = info.linkage == Linkage::Internal;
                 let scope = if internal { ".local" } else { ".global" };
                 writeln!(asm, "{scope} {symbol}").unwrap();
+                if let MonoItem::Fn(_) = item {
+                    // Rust does not promise that functions have different
+                    // addresses. It does for statics.
+                    asm.push_str(".foldable\n");
+                }
                 match result {
                     Ok(body) => asm.push_str(&body),
                     // Not an error yet: `core` is full of code no program

@@ -434,6 +434,12 @@ impl Emitter {
             return;
         }
         if bytes <= 8 {
+            if let (Some(from), Some(to)) = (from.frame_offset(), to.frame_offset())
+                && self.held(from, bytes).is_none()
+                && self.store_halves(from, to, bytes)
+            {
+                return;
+            }
             let held = from.frame_offset().and_then(|at| self.held(at, bytes));
             let reg = held.unwrap_or(Reg::A);
             self.load_any(reg, from, bytes, self.clean);

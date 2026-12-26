@@ -17,6 +17,8 @@
 //!  .call name               the same for calls
 //!  .branch name ?A=0 W      a jump of any distance if the test holds
 //!  .loadpointer name+2      LC(5) with a byte address, plus bytes
+//! .foldable                 anywhere inside: may be the same as others that are
+//!                           equal and foldable
 //! .unit                     starts a new source, as far as `.local` goes
 //! ```
 //!

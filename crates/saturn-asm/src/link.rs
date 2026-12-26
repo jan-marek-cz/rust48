@@ -13,6 +13,7 @@ pub struct Program {
     pub symbols: BTreeMap<String, u32>,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Item<'a> {
     Label(&'a str),
     Inst(Inst),
@@ -31,7 +32,7 @@ enum Item<'a> {
     Pointer(&'a str, u32),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Flexible {
     Jump,
     Call,
@@ -84,6 +85,8 @@ struct Function<'a> {
     /// In nibbles.
     align: u32,
     items: Vec<(usize, Item<'a>)>,
+    /// Whether it may have the same address as others that are equal.
+    foldable: bool,
     unsupported: Option<&'a str>,
 }
 
@@ -155,14 +158,7 @@ pub fn link(sources: &[&str], entries: &[&str], origin: u32) -> Result<Program, 
             ));
         }
         chosen.push(index);
-        let labels: HashSet<_> = function
-            .items
-            .iter()
-            .filter_map(|(_, item)| match item {
-                Item::Label(label) => Some(*label),
-                _ => None,
-            })
-            .collect();
+        let labels = function.labels();
         for target in function.items.iter().filter_map(|(_, item)| item.target()) {
             if !labels.contains(target) {
                 let found = scope.find(function.source, target);
@@ -171,11 +167,11 @@ pub fn link(sources: &[&str], entries: &[&str], origin: u32) -> Result<Program, 
         }
     }
 
-    let nibbles = place(&functions, &chosen, &scope, origin)?;
-    let (nibbles, addresses) = nibbles;
+    let same = fold(&functions, &chosen, &scope);
+    let (nibbles, addresses) = place(&functions, &chosen, &scope, &same, origin)?;
     let globals = chosen.iter().filter(|index| functions[**index].global);
     let symbols = globals
-        .map(|i| (functions[*i].name.to_owned(), addresses[i]))
+        .map(|i| (functions[*i].name.to_owned(), addresses[&same[i]]))
         .collect();
     Ok(Program {
         origin,
@@ -184,16 +180,56 @@ pub fn link(sources: &[&str], entries: &[&str], origin: u32) -> Result<Program, 
     })
 }
 
+/// Finds functions and constants that are equal, and may be the same. Returns
+/// which one to use instead of each.
+fn fold(functions: &[Function], chosen: &[usize], scope: &Scope) -> HashMap<usize, usize> {
+    let mut same: HashMap<_, _> = chosen.iter().map(|index| (*index, *index)).collect();
+    // Folding some can make those that refer to them equal.
+    loop {
+        let mut first = HashMap::new();
+        let mut next = same.clone();
+        for &index in chosen {
+            let function = &functions[index];
+            if !function.foldable {
+                continue;
+            }
+            let labels = function.labels();
+            let resolve = |(_, item): &(usize, _)| {
+                let item: &Item = item;
+                match item.target() {
+                    Some(name) if !labels.contains(name) => {
+                        let target = scope.find(function.source, name).expect("reachable");
+                        (item.without_target(), Some(same[&target]))
+                    }
+                    _ => (item.clone(), None),
+                }
+            };
+            let items: Vec<_> = function.items.iter().map(resolve).collect();
+            next.insert(
+                index,
+                *first.entry((function.align, items)).or_insert(index),
+            );
+        }
+        if next == same {
+            return same;
+        }
+        same = next;
+    }
+}
+
 /// Assigns addresses and encodes everything. Returns the code and the address of
 /// every function.
 fn place(
     functions: &[Function],
     chosen: &[usize],
     scope: &Scope,
+    same: &HashMap<usize, usize>,
     origin: u32,
 ) -> Result<(Vec<u8>, HashMap<usize, u32>), String> {
+    let used = chosen.iter().copied().filter(|index| same[index] == *index);
+    let chosen: Vec<_> = used.collect();
     let mut sizes = Vec::new();
-    for &index in chosen {
+    for &index in &chosen {
         let items = functions[index].items.iter();
         sizes.push(items.map(|(_, i)| i.len()).collect::<Result<Vec<_>, _>>()?);
     }
@@ -216,8 +252,9 @@ fn place(
         for ((index, sizes), forms) in chosen.iter().zip(&mut sizes).zip(&mut forms) {
             let function = &functions[*index];
             nibbles.resize((addresses[index] - origin) as usize, 0);
-            let find =
-                |name: &str| addresses[&scope.find(function.source, name).expect("reachable")];
+            let find = |name: &str| {
+                addresses[&same[&scope.find(function.source, name).expect("reachable")]]
+            };
             done &= function.emit(addresses[index], find, sizes, forms, &mut nibbles)?;
         }
         if done {
@@ -260,6 +297,7 @@ fn parse<'a>(
                 // Function pointers hold byte addresses.
                 align: 2,
                 items: vec![],
+                foldable: false,
                 unsupported: None,
             });
             continue;
@@ -273,6 +311,10 @@ fn parse<'a>(
             continue;
         }
         let bad = || format!("line {number}: bad operand: {line}");
+        if word == ".foldable" {
+            function.foldable = true;
+            continue;
+        }
         if word == ".align" {
             let bytes = rest.parse().ok().filter(|n: &u32| n.is_power_of_two());
             function.align = 2 * bytes.ok_or_else(bad)?;
@@ -370,6 +412,17 @@ impl<'a> Item<'a> {
         }
     }
 
+    fn without_target(&self) -> Item<'a> {
+        match self.clone() {
+            Item::Yes(_) => Item::Yes(Some("")),
+            Item::Ref(mnemonic, _, offset) => Item::Ref(mnemonic, "", offset),
+            Item::Pointer(_, offset) => Item::Pointer("", offset),
+            Item::LoadPointer(_, offset) => Item::LoadPointer("", offset),
+            Item::Flexible(kind, _) => Item::Flexible(kind, ""),
+            other => other,
+        }
+    }
+
     fn len(&self) -> Result<u32, String> {
         Ok(match self {
             Item::Label(_) => 0,
@@ -390,7 +443,15 @@ impl<'a> Item<'a> {
     }
 }
 
-impl Function<'_> {
+impl<'a> Function<'a> {
+    fn labels(&self) -> HashSet<&'a str> {
+        let labels = self.items.iter().filter_map(|(_, item)| match item {
+            Item::Label(label) => Some(*label),
+            _ => None,
+        });
+        labels.collect()
+    }
+
     /// Encodes the function at address `start`. Returns false if some branches
     /// needed a longer form, so that the result is not usable yet.
     fn emit(
