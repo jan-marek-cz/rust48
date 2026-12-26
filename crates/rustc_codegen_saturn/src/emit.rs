@@ -77,6 +77,8 @@ pub struct Emitter {
     /// The approximate size of the code in nibbles, for choosing between ways to
     /// write the same.
     pub size: usize,
+    /// Every move of D1 between two frame offsets.
+    pub moves: Vec<(i64, i64)>,
     /// The shared routines that the code calls, by name.
     pub shared: BTreeMap<String, String>,
 }
@@ -253,27 +255,23 @@ impl Emitter {
         self.c_free && slots.iter().all(|slot| slot.0 < VIRTUAL)
     }
 
-    /// Starts a function, with D1 at the top of its frame. `return_slot` is for
-    /// functions that call others: they move the return address there from the
-    /// hardware stack, which has only 8 levels, and interrupts need some of them.
-    pub fn enter(&mut self, frame: i64, return_slot: Option<i64>) {
-        self.state.cursor = frame;
-        if let Some(slot) = return_slot {
-            self.op("C=RSTK");
-            self.seek(slot, None);
-            self.op("DAT1=C A");
+    /// Starts a function, with D1 at `return_slot`. Functions that call others
+    /// have to `save` their return address there: it comes on the hardware
+    /// stack, which has only 8 levels, and interrupts need some of them.
+    pub fn enter(&mut self, return_slot: i64, save: bool) {
+        self.state.cursor = return_slot;
+        if save {
+            self.ops(&["C=RSTK", "DAT1=C A"]);
         }
     }
 
     /// Undoes `enter` and returns.
-    pub fn leave(&mut self, frame: i64, return_slot: Option<i64>) {
+    pub fn leave(&mut self, return_slot: i64, saved: bool) {
         self.new_statement();
-        if let Some(slot) = return_slot {
-            self.seek(slot, Some(Reg::C));
+        self.seek(return_slot, Some(Reg::C));
+        if saved {
             self.ops(&["C=DAT1 A", "RSTK=C"]);
         }
-        self.new_statement();
-        self.seek(frame, Some(Reg::C));
         self.op("RTN");
     }
 
@@ -281,11 +279,6 @@ impl Emitter {
     /// GOSUB, so call a jump instead.
     pub fn call_c(&mut self) {
         self.call_shared("call_c", |out| out.ops(&["C=C+C A", "PC=C"]));
-    }
-
-    /// Points D1 at the frame base, below which a callee's frame starts.
-    pub fn home(&mut self) {
-        self.seek(0, None);
     }
 
     pub fn cursor(&self) -> i64 {
@@ -297,13 +290,16 @@ impl Emitter {
         assert!(offset < VIRTUAL, "this local has no slot");
         let c = self.c_is_free();
         let dead = if c { Some(Reg::C) } else { dead };
+        if offset != self.state.cursor {
+            self.moves.push((self.state.cursor, offset));
+        }
         self.move_ptr(Ptr::D1, offset - self.state.cursor, dead);
         self.c_free |= c;
         self.state.cursor = offset;
     }
 
     /// The number of nibbles it takes to move a pointer.
-    fn move_cost(delta: i64, dead: Option<Reg>) -> i64 {
+    pub fn move_cost(delta: i64, dead: Option<Reg>) -> i64 {
         let steps = 3 * ((delta.abs() + 15) / 16);
         steps.min(match dead {
             Some(Reg::C) => 15,

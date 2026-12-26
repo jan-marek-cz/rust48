@@ -156,17 +156,20 @@ impl<'a> Machine<'a> {
         cpu.p = 0;
         cpu.rstk = Default::default();
         (STACK - 0x400..STACK).for_each(|addr| cpu.mem.set_nibble(addr, 0xA));
-        cpu.ptrs[Ptr::D1 as usize] = STACK;
-        // The return value, then the arguments, below the stack pointer.
+        // From the top down: the return value, the return address, which D1 points
+        // at, and the arguments.
         let slot = 2 * bytes.next_multiple_of(4) as u32;
-        for (i, arg) in (2..).zip(args) {
-            cpu.mem.write(STACK - i * slot, 2 * bytes as u32, *arg);
+        let return_slot = STACK - slot - 8;
+        cpu.ptrs[Ptr::D1 as usize] = return_slot;
+        for (i, arg) in (1..).zip(args) {
+            cpu.mem
+                .write(return_slot - i * slot, 2 * bytes as u32, *arg);
         }
         match cpu.call(self.program.symbols[name], 50_000_000) {
             Ok(()) => {
                 assert_eq!(
                     cpu.ptr(Ptr::D1),
-                    STACK,
+                    return_slot,
                     "{name} must restore the stack pointer"
                 );
                 assert_eq!(cpu.p, 0, "{name} must leave P at 0");

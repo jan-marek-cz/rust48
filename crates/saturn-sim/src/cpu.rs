@@ -38,6 +38,54 @@ pub struct Cpu {
     pub rstk: ReturnStack,
     pub mem: Memory,
     pub cycles: u64,
+    decoded: Cache,
+}
+
+/// The most nibbles that decoding looks at.
+const LONGEST: usize = 21;
+
+/// An instruction, and what it was decoded from.
+#[derive(Clone, Copy)]
+struct Decoded {
+    nibbles: [u8; LONGEST],
+    inst: Inst,
+    len: u32,
+    /// The cycles for P = 0, if a jump is not taken and if it is.
+    cycles: [u32; 2],
+}
+
+/// Instructions that have been executed before.
+#[derive(Default)]
+struct Cache {
+    /// For every address the index in `entries` plus 1, or 0.
+    index: Vec<u32>,
+    entries: Vec<Decoded>,
+}
+
+impl Cache {
+    fn decode(&mut self, mem: &Memory, addr: u32) -> Option<Decoded> {
+        let addr = addr & ADDR_MASK;
+        let nibbles = std::array::from_fn(|i| mem.nibble(addr + i as u32));
+        if self.index.is_empty() {
+            self.index = vec![0; ADDR_MASK as usize + 1];
+        }
+        let index = &mut self.index[addr as usize];
+        // The program may have changed its own code.
+        if let Some(entry) = self.entries.get((*index as usize).wrapping_sub(1))
+            && entry.nibbles == nibbles
+        {
+            return Some(*entry);
+        }
+        let (inst, len) = Inst::decode(&nibbles)?;
+        self.entries.push(Decoded {
+            nibbles,
+            inst,
+            len: len as u32,
+            cycles: [false, true].map(|taken| inst.cycles(0, taken)),
+        });
+        *index = self.entries.len() as u32;
+        self.entries.last().copied()
+    }
 }
 
 const STICKY_BIT: u8 = 2;
@@ -75,9 +123,11 @@ impl Cpu {
 
     fn execute(&mut self) -> Result<(), Trap> {
         let start = self.pc;
-        let nibs: [u8; 21] = std::array::from_fn(|i| self.mem.nibble(start + i as u32));
-        let (inst, len) = Inst::decode(&nibs).ok_or(Trap::IllegalInstruction)?;
-        let next = (start + len as u32) & ADDR_MASK;
+        let decoded = self.decoded.decode(&self.mem, start);
+        let Decoded {
+            inst, len, cycles, ..
+        } = decoded.ok_or(Trap::IllegalInstruction)?;
+        let next = (start + len) & ADDR_MASK;
         let p = self.p;
         self.pc = next;
         let mut taken = true;
@@ -240,7 +290,11 @@ impl Cpu {
             _ => return Err(Trap::Unimplemented(inst)),
         }
         self.pc &= ADDR_MASK;
-        self.cycles += u64::from(inst.cycles(p, taken));
+        let cycles = match p {
+            0 => cycles[usize::from(taken)],
+            _ => inst.cycles(p, taken),
+        };
+        self.cycles += u64::from(cycles);
         Ok(())
     }
 

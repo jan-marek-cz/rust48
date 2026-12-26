@@ -1,6 +1,7 @@
 //! Decides which locals can share a frame slot, and where the slots are.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
@@ -14,6 +15,8 @@ use rustc_mir_dataflow::Analysis;
 use rustc_mir_dataflow::impls::{
     DefUse, MaybeLiveLocals, MaybeStorageLive, always_storage_live_locals, borrowed_locals,
 };
+
+use crate::emit::{Emitter, Reg};
 
 /// What the lowering has to know about a function's locals.
 pub struct Locals {
@@ -35,19 +38,67 @@ pub struct Locals {
     copies: Vec<(Local, Local)>,
 }
 
-/// Which locals get their slots first, and so end up close to the arguments.
+/// How to lay out a frame.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Order {
-    /// Small and often used ones.
+pub enum Layout<'a> {
+    /// Small and often used locals first.
     Dense,
-    /// The opposite: these are close to the next function's frame.
-    Sparse,
-    /// The order in which they are declared.
-    Declared,
+    /// Nothing is shared, so that offsets say which local they belong to.
+    Unshared,
+    /// To make the moves short that code for the unshared layout had.
+    Short(&'a Moves),
 }
 
-impl Order {
-    pub const ALL: [Order; 3] = [Order::Dense, Order::Sparse, Order::Declared];
+/// A position in the frame, for any layout.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Spot {
+    /// In nibbles from the frame's top down.
+    Top(i64),
+    /// In nibbles from the end of the local's slot up.
+    Local(Local, i64),
+    /// In nibbles from the frame's end down.
+    Base(i64),
+}
+
+/// How often D1 moves between two places.
+#[derive(PartialEq)]
+pub struct Moves(Vec<(Spot, Spot, i64)>);
+
+impl Moves {
+    /// `depths` and `frame` are the layout that the moves were recorded for.
+    pub fn new(
+        moves: &[(i64, i64)],
+        depths: &IndexVec<Local, Option<i64>>,
+        sizes: &IndexVec<Local, i64>,
+        frame: i64,
+        wanted: &[(Local, i64)],
+    ) -> Self {
+        let mut slots: Vec<_> = wanted
+            .iter()
+            .filter_map(|(local, _)| Some((depths[*local]?, *local)))
+            .collect();
+        slots.sort();
+        let spot = |offset: i64| {
+            let depth = frame - offset;
+            if offset <= 0 {
+                return Spot::Base(-offset);
+            }
+            // The first slot that ends at or below this.
+            let index = slots.partition_point(|(end, _)| *end < depth);
+            match slots.get(index) {
+                Some(&(end, local)) if depth > end - sizes[local] => {
+                    Spot::Local(local, end - depth)
+                }
+                _ => Spot::Top(depth),
+            }
+        };
+        let mut counts = BTreeMap::new();
+        for &(from, to) in moves {
+            *counts.entry((from.min(to), from.max(to))).or_insert(0) += 1;
+        }
+        let edges = counts.iter();
+        Moves(edges.map(|(&(a, b), n)| (spot(a), spot(b), *n)).collect())
+    }
 }
 
 /// Counts how often locals are mentioned.
@@ -223,7 +274,7 @@ impl Locals {
     /// the top is (0, 8). Returns the size of the frame as well.
     pub fn place(
         &self,
-        order: Order,
+        layout: Layout<'_>,
         mut fixed: Vec<(Local, (i64, i64))>,
         reserved: &[(i64, i64)],
         mut wanted: Vec<(Local, i64)>,
@@ -232,12 +283,19 @@ impl Locals {
         for (local, (_, end)) in &fixed {
             depths[*local] = Some(*end);
         }
-        let density = |(local, size): &(Local, i64)| self.uses[*local] as i64 * 256 / size;
-        match order {
-            Order::Dense => wanted.sort_by_key(|slot| std::cmp::Reverse(density(slot))),
-            Order::Sparse => wanted.sort_by_key(density),
-            Order::Declared => {}
+        wanted
+            .sort_by_key(|(local, size)| std::cmp::Reverse(self.uses[*local] as i64 * 256 / size));
+        if layout == Layout::Unshared {
+            let ends = fixed.iter().map(|(_, slot)| slot).chain(reserved);
+            let mut depth = ends.map(|slot| slot.1).max().unwrap_or(0);
+            for (local, size) in wanted {
+                depth += size;
+                depths[local] = Some(depth);
+            }
+            // So that no local is at offset 0, which means the frame's end.
+            return (depths, depth + 8);
         }
+        let first_wanted = fixed.len();
         for (local, size) in wanted {
             let mut taken: Vec<_> = fixed
                 .iter()
@@ -267,9 +325,103 @@ impl Locals {
             depths[local] = Some(start + size);
             fixed.push((local, (start, start + size)));
         }
+        if let Layout::Short(moves) = layout {
+            self.shorten(moves, &mut fixed, first_wanted, reserved, &mut depths);
+        }
         let slots = fixed.iter().map(|(_, slot)| slot).chain(reserved);
         let frame = slots.map(|slot| slot.1).max().unwrap_or(0);
         (depths, frame)
+    }
+
+    /// Moves slots, from index `first` on, to where they are cheaper to reach.
+    fn shorten(
+        &self,
+        moves: &Moves,
+        slots: &mut [(Local, (i64, i64))],
+        first: usize,
+        reserved: &[(i64, i64)],
+        depths: &mut IndexVec<Local, Option<i64>>,
+    ) {
+        let mut edges: IndexVec<Local, Vec<_>> = IndexVec::from_elem(vec![], &self.uses);
+        for edge @ (a, b, _) in &moves.0 {
+            if let Spot::Local(local, _) = a {
+                edges[*local].push(edge);
+            }
+            if let Spot::Local(local, _) = b
+                && !matches!(a, Spot::Local(other, _) if other == local)
+            {
+                edges[*local].push(edge);
+            }
+        }
+        let is_base = |spot: &Spot| matches!(spot, Spot::Base(_));
+        let at_base: Vec<_> = (moves.0.iter())
+            .filter(|(a, b, _)| is_base(a) != is_base(b))
+            .collect();
+        let cost = |edges: &[&(Spot, Spot, i64)], depths: &IndexVec<Local, Option<i64>>, frame| {
+            let depth = |spot| match spot {
+                Spot::Top(depth) => depth,
+                Spot::Local(local, up) => depths[local].expect("it has a slot") - up,
+                Spot::Base(down) => frame + down,
+            };
+            let cost = |(a, b, count): &&(Spot, Spot, i64)| {
+                count * Emitter::move_cost(depth(*a) - depth(*b), Some(Reg::C))
+            };
+            edges.iter().map(cost).sum::<i64>()
+        };
+        for _ in 0..4 {
+            let mut changed = false;
+            for i in first..slots.len() {
+                let (local, old) = slots[i];
+                let size = old.1 - old.0;
+                let others = slots.iter().enumerate().filter(|(j, _)| *j != i);
+                let ends = others
+                    .clone()
+                    .map(|(_, slot)| slot.1)
+                    .chain(reserved.iter().copied());
+                let rest = ends.map(|slot| slot.1).max().unwrap_or(0);
+                let mut taken: Vec<_> = others
+                    .filter(|(_, (other, _))| self.conflicts[local].contains(*other))
+                    .map(|(_, slot)| slot.1)
+                    .chain(reserved.iter().copied())
+                    .collect();
+                taken.sort();
+                let fits = |start: i64| {
+                    let clear = |slot: &(i64, i64)| slot.1 <= start || start + size <= slot.0;
+                    start >= 0 && taken.iter().all(clear)
+                };
+                let mut starts = vec![old.0, 0];
+                starts.extend(taken.iter().flat_map(|slot| [slot.1, slot.0 - size]));
+                let partners = |start: i64| {
+                    let same = |(a, b): &&(Local, Local)| {
+                        let other = if local == *a { *b } else { *a };
+                        (local == *a || local == *b) && depths[other] == Some(start + size)
+                    };
+                    self.copies.iter().filter(same).count() as i64
+                };
+                let partners: Vec<_> = starts.iter().map(|start| partners(*start)).collect();
+                let mut best = None;
+                for (start, partners) in starts.into_iter().zip(partners) {
+                    if start + size > rest.max(old.1) + size || !fits(start) {
+                        continue;
+                    }
+                    depths[local] = Some(start + size);
+                    let frame = rest.max(start + size);
+                    // A copy to the same place is free.
+                    let total = cost(&edges[local], depths, frame) + cost(&at_base, depths, frame)
+                        - 12 * partners;
+                    if best.is_none_or(|(least, _)| total < least) {
+                        best = Some((total, start));
+                    }
+                }
+                let (_, start) = best.expect("the old place fits");
+                depths[local] = Some(start + size);
+                slots[i].1 = (start, start + size);
+                changed |= start != old.0;
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 }
 

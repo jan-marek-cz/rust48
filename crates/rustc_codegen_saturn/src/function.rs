@@ -1,9 +1,10 @@
 //! Lowers the MIR of one function.
 //!
 //! Locals live in the frame, in their rustc layout. The frame grows down: the
-//! return value is right below the caller's stack pointer, followed by the
-//! arguments and the other locals, so that a caller can find the first two
-//! without knowing anything else about the function.
+//! return value is right below the caller's frame, followed by the return address,
+//! the arguments and the other locals, so that a caller can find the first three
+//! without knowing anything else about the function. At the call and the return,
+//! D1 points at the return address's slot.
 //!
 //! A local gets no slot if every use finds its value still in a register. That
 //! is found out by trying: the code is generated as if it were so for all that
@@ -20,8 +21,8 @@ use rustc_middle::mir::traversal::mono_reachable_as_bitset;
 use rustc_middle::mir::visit::{PlaceContext, Visitor};
 use rustc_middle::mir::{
     AggregateKind, AssertKind, BasicBlock, BasicBlockData, BinOp, Body, CastKind, ConstValue,
-    Local, Location, NonDivergingIntrinsic, Operand, Place, PlaceElem, Rvalue, SourceInfo,
-    Statement, StatementKind, TerminatorKind, UnOp,
+    Local, Location, NonDivergingIntrinsic, Operand, Place, PlaceElem, RETURN_PLACE, Rvalue,
+    SourceInfo, Statement, StatementKind, TerminatorKind, UnOp,
 };
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::layout::{LayoutCx, TyAndLayout};
@@ -30,7 +31,7 @@ use rustc_span::Spanned;
 
 use crate::data::{Address, Data};
 use crate::emit::{Emitter, Reg, State, VIRTUAL, opposite};
-use crate::frame::{Locals, Order, has_no_effect, unused_locals};
+use crate::frame::{Layout, Locals, Moves, has_no_effect, unused_locals};
 use crate::place::{Base, Slot};
 
 /// Defined by the runtime. Never returns.
@@ -57,8 +58,10 @@ pub struct Lowering<'a, 'tcx> {
     /// Holds the address for a call's result while the call runs.
     result_address: i64,
     frame: i64,
-    /// Where a function that calls others and returns keeps its return address.
-    return_slot: Option<i64>,
+    /// Where D1 points at the start and the end, which is where the return
+    /// address goes if the function has to `save` it.
+    return_slot: i64,
+    save: bool,
     live_in: IndexVec<BasicBlock, DenseBitSet<Local>>,
     /// Locals that do not matter.
     unused: DenseBitSet<Local>,
@@ -144,7 +147,8 @@ pub fn lower<'tcx>(
         location: None,
         result_address: 0,
         frame: 0,
-        return_slot: None,
+        return_slot: 0,
+        save: false,
         live_in: IndexVec::new(),
         unused: DenseBitSet::new_empty(body.local_decls.len()),
         wishes: vec![],
@@ -193,6 +197,7 @@ pub fn lower<'tcx>(
     let mut fixed = vec![];
     let mut reserved = vec![];
     let mut location = None;
+    let mut return_slot = (0, 0);
     // Some functions want the arguments of a closure as a tuple. Calls pass its
     // fields as separate arguments, so these have to be put together.
     let mut spread = vec![];
@@ -212,6 +217,9 @@ pub fn lower<'tcx>(
         } else {
             fixed.push((local, add(fx.slot_size(ty)?)));
         }
+        if local == RETURN_PLACE {
+            return_slot = add(RETURN_SLOT);
+        }
     }
     if instance.def.requires_caller_location(tcx) {
         let slot = add(RETURN_SLOT);
@@ -223,15 +231,15 @@ pub fn lower<'tcx>(
         fixed.push((tuple, add(fx.slot_size(ty)?)));
     }
 
-    let mut internal = |needed: bool| {
-        needed.then(|| {
-            let slot = add(RETURN_SLOT);
-            reserved.push(slot);
-            slot.1
-        })
-    };
-    let return_slot = internal(calls && returns);
-    let result_address = internal(results_elsewhere);
+    fx.save = calls && returns;
+    if fx.save {
+        reserved.push(return_slot);
+    }
+    let result_address = results_elsewhere.then(|| {
+        let slot = add(RETURN_SLOT);
+        reserved.push(slot);
+        slot.1
+    });
 
     // The others are placed as needed.
     let mut mentioned = DenseBitSet::new_empty(body.local_decls.len());
@@ -274,7 +282,9 @@ pub fn lower<'tcx>(
         in_memory.insert(*local);
         mentioned.remove(*local);
     }
-    let mut order = Order::ALL[0];
+    // Set once it is known which locals need slots.
+    let mut tracing = false;
+    let mut moves: Option<Moves> = None;
     let mut best: Option<Emitter> = None;
     let mut below = vec![];
     loop {
@@ -286,7 +296,12 @@ pub fn lower<'tcx>(
             .collect::<Vec<_>>();
         let empty = |(_, size): &(Local, i64)| *size == 0;
         let (none, wanted): (Vec<_>, Vec<_>) = wanted.into_iter().partition(empty);
-        let (depths, size) = locals.place(order, fixed.clone(), &reserved, wanted);
+        let layout = match &moves {
+            Some(moves) => Layout::Short(moves),
+            None if tracing => Layout::Unshared,
+            None => Layout::Dense,
+        };
+        let (depths, size) = locals.place(layout, fixed.clone(), &reserved, wanted.clone());
         fx.frame = size;
         let mut next = VIRTUAL;
         fx.slots = depths
@@ -309,7 +324,7 @@ pub fn lower<'tcx>(
         }
         fx.wishes.clear();
         fx.location = location.map(|depth| size - depth);
-        fx.return_slot = return_slot.map(|depth| size - depth);
+        fx.return_slot = size - return_slot.1;
         fx.result_address = result_address.map_or(0, |depth| size - depth);
         fx.out.exposed = locals
             .borrowed
@@ -319,19 +334,11 @@ pub fn lower<'tcx>(
             .collect();
         fx.function(&spread)?;
         let out = std::mem::take(&mut fx.out);
-        if out.spilled.is_empty() {
-            if best.is_none() {
-                // Now it is known which locals have to be in memory.
-                fx.wishes.retain(|(local, _)| mentioned.contains(*local));
-                below = locals.below_frame(&fx.wishes, &sizes);
-                best = Some(out);
-                if !below.is_empty() {
-                    continue;
-                }
-            } else if best.as_ref().is_some_and(|best| out.size < best.size) {
-                best = Some(out);
+        if !out.spilled.is_empty() {
+            if best.is_some() {
+                // Rare, and there is a result already.
+                break;
             }
-        } else if best.is_none() {
             let before = in_memory.count();
             for offset in out.spilled {
                 // The last one that starts at or before this offset.
@@ -342,10 +349,22 @@ pub fn lower<'tcx>(
             assert!(in_memory.count() > before, "no progress");
             continue;
         }
-        // It works. See if another order of the slots gives shorter code.
-        let next = Order::ALL.iter().skip_while(|o| **o != order).nth(1);
-        let Some(next) = next else { break };
-        order = *next;
+        if tracing && moves.is_none() {
+            moves = Some(Moves::new(&out.moves, &depths, &sizes, size, &wanted));
+            continue;
+        }
+        let first = best.is_none();
+        if best.as_ref().is_none_or(|best| out.size < best.size) {
+            best = Some(out);
+        }
+        if !first {
+            break;
+        }
+        // Now it is known which locals have to be in memory. The next round
+        // records how D1 moves between them, and the last one makes use of it.
+        fx.wishes.retain(|(local, _)| mentioned.contains(*local));
+        below = locals.below_frame(&fx.wishes, &sizes);
+        tracing = true;
     }
     let (text, shared) = best.expect("the loop only ends with a result").finish();
     fx.data.shared.extend(shared);
@@ -373,7 +392,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
         let body = self.body;
         self.panics = false;
         self.starts = IndexVec::from_elem(None, &body.basic_blocks);
-        self.out.enter(self.frame, self.return_slot);
+        self.out.enter(self.return_slot, self.save);
         self.out.new_statement();
         if let Some(tuple) = body.spread_arg {
             let tuple = self.place(tuple.into())?;
@@ -1862,6 +1881,8 @@ impl<'tcx> Lowering<'_, 'tcx> {
         let mut offset = -self.slot_size(dest.layout.ty)?;
         let result = Slot::frame(offset, dest.layout);
         self.wish(result_local, offset);
+        offset -= RETURN_SLOT;
+        let return_slot = offset;
         let mut vtable = None;
         let mut passed = vec![];
         for (i, arg) in args.iter().enumerate() {
@@ -1893,15 +1914,15 @@ impl<'tcx> Lowering<'_, 'tcx> {
         self.out.new_statement();
         if let (Some(entry), Some(vtable)) = (method, vtable) {
             self.out.load_entry(&vtable, entry as u64);
-            self.out.home();
+            self.out.seek(return_slot, None);
             self.out.call_c();
         } else if let Some(callee) = callee {
-            self.out.home();
+            self.out.seek(return_slot, None);
             self.out
                 .op(format_args!(".call {}", self.tcx.symbol_name(callee).name));
         } else {
             self.load(Reg::C, func)?;
-            self.out.home();
+            self.out.seek(return_slot, None);
             self.out.call_c();
         }
         self.out.new_statement();
@@ -1944,7 +1965,8 @@ impl<'tcx> Lowering<'_, 'tcx> {
         }
         self.out.new_statement();
         self.out.copy_slots(copies);
-        for (to, value) in others {
+        // The first one last: D1 has to go to the return address above it.
+        for (to, value) in others.into_iter().rev() {
             self.out.new_statement();
             self.store_value(&to, &value);
         }
@@ -1987,7 +2009,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
         // The glue returns nothing, and takes a pointer.
         let layout = self.layout(Ty::new_mut_ptr(self.tcx, ty))?;
         let bytes = layout.size.bytes();
-        let argument = Slot::frame(-2 * bytes as i64, layout);
+        let argument = Slot::frame(-RETURN_SLOT - 2 * bytes as i64, layout);
         self.out.address(place);
         if let Some(meta) = place.meta {
             self.out.load_meta(meta);
@@ -1997,7 +2019,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
             if place.meta.is_some() {
                 self.out.store_place(Reg::C, &argument.part(4, layout), 4);
             }
-            self.out.home();
+            self.out.seek(-RETURN_SLOT, None);
             let symbol = self.tcx.symbol_name(glue).name;
             self.out.op(format_args!(".call {symbol}"));
             return Ok(());
@@ -2009,7 +2031,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
         // The first vtable entry is null if there is nothing to do.
         let end = self.out.new_label();
         self.out.load_entry(&argument, 0);
-        self.out.home();
+        self.out.seek(-RETURN_SLOT, None);
         self.out.branch_if("?C=0 W", &end);
         self.out.call_c();
         self.out.label(&end);
@@ -2021,7 +2043,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
         let end = &data.terminator;
         match &end.kind {
             TerminatorKind::Goto { target, .. } => self.goto(*target),
-            TerminatorKind::Return => self.out.leave(self.frame, self.return_slot),
+            TerminatorKind::Return => self.out.leave(self.return_slot, self.save),
             TerminatorKind::Unreachable => self.panic(),
             TerminatorKind::SwitchInt { discr, .. } => {
                 let (arms, otherwise) = self.arms(data);

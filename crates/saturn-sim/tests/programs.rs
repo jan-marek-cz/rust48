@@ -98,3 +98,18 @@ fn stops_on_what_compiled_code_must_not_do() {
         Some(Trap::Unimplemented(_))
     ));
 }
+#[test]
+fn code_may_change_itself() {
+    // P= 1, then RTN. The second time, the first instruction is P= 2.
+    let mut cpu = Cpu::default();
+    let write = |cpu: &mut Cpu, code: &[u8]| {
+        for (addr, nibble) in (0x100..).zip(code) {
+            cpu.mem.set_nibble(addr, *nibble);
+        }
+    };
+    for p in [1, 2] {
+        write(&mut cpu, &[2, p, 0, 1]);
+        cpu.call(0x100, 1000).unwrap();
+        assert_eq!(cpu.p, p);
+    }
+}
