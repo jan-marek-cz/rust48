@@ -2,21 +2,83 @@
 //!
 //! Register use: A and C hold operands, B is scratch, D is scratch that memory
 //! accesses destroy. R0-R3 are scratch within one operation, R1 and R2 within one
-//! memory access, R3 and R4 within one frame access. D1 is the stack pointer, and
-//! D0 points to other memory during an access. P is 0 between operations. Values are zero-extended to 64 bits.
+//! memory access, R4 within one pointer move. D1 is the stack pointer, and D0
+//! points to other memory. P is 0 between operations. Values are zero-extended
+//! to 64 bits.
+//!
+//! The emitter remembers which values A and C hold, so that loading them again
+//! is free. All code goes through `op`, which forgets what an instruction
+//! overwrites.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Write};
 
-/// Offsets beyond this are reached by arithmetic instead of `D1=D1+ 16` steps.
-const MAX_STEPS: i64 = 9;
+/// Frame offsets from here on belong to locals without a slot, which only exist
+/// in registers. If one has to be loaded after all, it goes to `spilled`: the
+/// code is then wrong, and must be generated again with a slot for that local.
+pub const VIRTUAL: i64 = 1 << 40;
+
+/// What is known about the value of A or C.
+#[derive(Clone)]
+struct Contents {
+    /// All bytes from this one on are zero.
+    width: u64,
+    /// Frame slots, as offset and size in bytes, that hold the same low bytes.
+    slots: Vec<(i64, u64)>,
+    constant: Option<u64>,
+}
+
+impl Default for Contents {
+    fn default() -> Self {
+        Contents {
+            width: 8,
+            slots: vec![],
+            constant: None,
+        }
+    }
+}
+
+/// What the code after a jump may rely on.
+#[derive(Clone, Default)]
+pub struct State {
+    /// Where D1 points, in nibbles from the frame base.
+    pub cursor: i64,
+    regs: [Contents; 2],
+    /// D0 points this many nibbles after where the pointer in this slot does.
+    pub d0: Option<(i64, i64)>,
+}
+
+impl State {
+    /// Only what must be the same for every jump to a block.
+    pub fn cursor_only(cursor: i64) -> Self {
+        State {
+            cursor,
+            ..State::default()
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Emitter {
     text: String,
-    /// Where D1 currently points, in nibbles from the frame base. Tracking it
-    /// saves returning to the base after every access.
-    cursor: i64,
+    pub state: State,
+    /// Whether C holds nothing that is still needed, so that moving a pointer
+    /// may destroy it.
+    c_free: bool,
+    /// Whether results should be zero-extended even if that takes extra code,
+    /// because they stay in a register.
+    pub clean: bool,
+    /// Frame ranges that memory accesses through D0 may reach.
+    pub exposed: Vec<(i64, i64)>,
+    /// The same, during the current statement.
+    exposed_now: Vec<(i64, i64)>,
+    pub spilled: BTreeSet<i64>,
     labels: usize,
+    /// The approximate size of the code in nibbles, for choosing between ways to
+    /// write the same.
+    pub size: usize,
+    /// The shared routines that the code calls, by name.
+    pub shared: BTreeMap<String, String>,
 }
 
 /// The assembly name of a data register that can access memory.
@@ -26,18 +88,96 @@ pub enum Reg {
     C,
 }
 
+impl Reg {
+    pub fn other(self) -> Reg {
+        if self == Reg::A { Reg::C } else { Reg::A }
+    }
+}
+
 impl Display for Reg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(if *self == Reg::A { "A" } else { "C" })
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Ptr {
+    D0,
+    D1,
+}
+
+/// The size operand of a memory access. Named fields are shorter.
+pub fn size(bytes: u64) -> String {
+    match bytes {
+        1 => "B".into(),
+        8 => "W".into(),
+        _ => (2 * bytes).to_string(),
+    }
+}
+
+/// About how many nibbles an instruction has.
+fn size_of_line(line: &str) -> usize {
+    let (word, operand) = line.split_once(' ').unwrap_or((line, ""));
+    match word {
+        ".jump" | "GOTO" | ".call" => 4,
+        ".branch" | "D0=(5)" | ".loadpointer" => 7,
+        "GOYES" | "RTN" | "RSTK=C" | "C=RSTK" => 2,
+        _ if word.starts_with("LC(") => 2 + usize::from(word.as_bytes()[3] - b'0'),
+        _ if word.contains("DAT") => 3 + usize::from(!matches!(operand, "A" | "B")),
+        _ if operand == "A" && !word.starts_with('?') => 2,
+        _ => 3,
+    }
+}
+
+/// The test that holds when `test` does not.
+pub fn opposite(test: &str) -> String {
+    let pairs = [("<=", ">"), (">=", "<"), ("#", "="), ("=", "#")];
+    let more = [("<", ">="), (">", "<=")];
+    let (from, to) = pairs
+        .into_iter()
+        .chain(more)
+        .find(|(from, _)| test.contains(from))
+        .expect("tests compare something");
+    test.replacen(from, to, 1)
+}
+
+fn overlap(a: (i64, i64), b: (i64, i64)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+fn range((offset, bytes): (i64, u64)) -> (i64, i64) {
+    (offset, offset + 2 * bytes as i64)
+}
+
 impl Emitter {
-    pub fn finish(self) -> String {
-        self.text
+    /// The code, and the shared routines that it needs.
+    pub fn finish(self) -> (String, BTreeMap<String, String>) {
+        (self.text, self.shared)
     }
 
+    /// Emits an instruction, and forgets what it overwrites.
     pub fn op(&mut self, line: impl Display) {
+        let line = line.to_string();
+        let is = |prefixes: &[&str]| prefixes.iter().any(|p| line.starts_with(p));
+        if is(&["A=", "ASL", "ASR"]) {
+            self.forget(Reg::A);
+        } else if is(&["C=", "CSL", "CSR", "LC(", ".loadpointer "]) {
+            self.forget(Reg::C);
+        } else if is(&["D0="]) {
+            self.state.d0 = None;
+        } else if is(&["DAT0="]) {
+            let exposed = [&self.exposed[..], &self.exposed_now].concat();
+            exposed.into_iter().for_each(|range| self.overwrite(range));
+        } else if !is(&[
+            "B=", "BSR", "D=", "DSR", "R0=", "R1=", "R2=", "R3=", "R4=", "SB=0", "P= ", "?",
+            "GOC ", "GONC ", "GOYES ", "GOTO ", "D1=", "DAT1=", "RSTK=", ".jump ", ".branch ",
+        ]) {
+            // Calls, exchanges and the like.
+            self.forget(Reg::A);
+            self.forget(Reg::C);
+            self.state.d0 = None;
+        }
+        self.size += size_of_line(&line);
         writeln!(self.text, " {line}").unwrap();
     }
 
@@ -45,8 +185,34 @@ impl Emitter {
         lines.iter().for_each(|line| self.op(line));
     }
 
+    fn forget(&mut self, reg: Reg) {
+        self.state.regs[reg as usize] = Contents::default();
+        if reg == Reg::C {
+            self.c_free = false;
+        }
+    }
+
+    /// A place that can be reached in ways that are not known here, so nothing is
+    /// known about the registers.
     pub fn label(&mut self, name: impl Display) {
+        self.forget(Reg::A);
+        self.forget(Reg::C);
+        self.state.d0 = None;
         writeln!(self.text, "{name}:").unwrap();
+    }
+
+    /// A label for a jump over code that changes only C.
+    fn label_after_c(&mut self, name: &str) {
+        let (a, d0) = (self.state.regs[0].clone(), self.state.d0);
+        self.label(name);
+        self.state.regs[0] = a;
+        self.state.d0 = d0;
+    }
+
+    /// Starts a block with what is known at the jumps to it.
+    pub fn block(&mut self, name: impl Display, state: State) {
+        self.label(name);
+        self.state = state;
     }
 
     pub fn new_label(&mut self) -> String {
@@ -60,110 +226,412 @@ impl Emitter {
         self.op(format_args!("GOYES {label}"));
     }
 
-    /// Reserves the frame. If the function makes calls, it also moves the return
-    /// address from the hardware stack to the bottom of the frame: that stack
-    /// has only 8 levels, and interrupts need some of them.
-    pub fn enter(&mut self, nibbles: i64, calls: bool) {
-        self.move_ptr(-nibbles);
-        if calls {
-            self.ops(&["C=RSTK", "DAT1=C A"]);
+    /// Calls a routine that all functions share, which `body` writes. It must
+    /// not call others: the hardware stack is small.
+    pub fn call_shared(&mut self, name: &str, body: impl Fn(&mut Emitter)) {
+        let name = format!("__saturn_{name}");
+        self.op(format_args!(".call {name}"));
+        self.shared.entry(name).or_insert_with(|| {
+            let mut out = Emitter::default();
+            body(&mut out);
+            out.op("RTN");
+            out.text
+        });
+    }
+
+    /// Between statements: nothing in the registers is needed, except for
+    /// locals that have no other place.
+    pub fn new_statement(&mut self) {
+        self.c_free = true;
+        self.clean = false;
+        self.exposed_now.clear();
+    }
+
+    /// Whether C can be overwritten.
+    fn c_is_free(&self) -> bool {
+        let slots = &self.state.regs[Reg::C as usize].slots;
+        self.c_free && slots.iter().all(|slot| slot.0 < VIRTUAL)
+    }
+
+    /// Starts a function, with D1 at the top of its frame. `return_slot` is for
+    /// functions that call others: they move the return address there from the
+    /// hardware stack, which has only 8 levels, and interrupts need some of them.
+    pub fn enter(&mut self, frame: i64, return_slot: Option<i64>) {
+        self.state.cursor = frame;
+        if let Some(slot) = return_slot {
+            self.op("C=RSTK");
+            self.seek(slot, None);
+            self.op("DAT1=C A");
         }
     }
 
     /// Undoes `enter` and returns.
-    pub fn leave(&mut self, nibbles: i64, calls: bool) {
-        self.home();
-        if calls {
+    pub fn leave(&mut self, frame: i64, return_slot: Option<i64>) {
+        self.new_statement();
+        if let Some(slot) = return_slot {
+            self.seek(slot, Some(Reg::C));
             self.ops(&["C=DAT1 A", "RSTK=C"]);
         }
-        self.move_ptr(nibbles);
+        self.new_statement();
+        self.seek(frame, Some(Reg::C));
         self.op("RTN");
     }
 
     /// Calls the function whose byte address is in C. There is no indirect
     /// GOSUB, so call a jump instead.
     pub fn call_c(&mut self) {
-        let (jump, over) = (self.new_label(), self.new_label());
-        self.op("C=C+C A");
-        self.op(format_args!("GOSUB {jump}"));
-        self.op(format_args!("GOTO {over}"));
-        self.label(&jump);
-        self.op("PC=C");
-        self.label(&over);
+        self.call_shared("call_c", |out| out.ops(&["C=C+C A", "PC=C"]));
     }
 
-    /// Points D1 back at the frame base, as every block boundary expects.
+    /// Points D1 at the frame base, below which a callee's frame starts.
     pub fn home(&mut self) {
-        self.seek(0);
+        self.seek(0, None);
     }
 
     pub fn cursor(&self) -> i64 {
-        self.cursor
+        self.state.cursor
     }
 
-    fn seek(&mut self, offset: i64) {
-        self.move_ptr(offset - self.cursor);
-        self.cursor = offset;
+    /// Points D1 at a frame offset. `dead` can be overwritten.
+    pub fn seek(&mut self, offset: i64, dead: Option<Reg>) {
+        assert!(offset < VIRTUAL, "this local has no slot");
+        let c = self.c_is_free();
+        let dead = if c { Some(Reg::C) } else { dead };
+        self.move_ptr(Ptr::D1, offset - self.state.cursor, dead);
+        self.c_free |= c;
+        self.state.cursor = offset;
     }
 
-    /// Moves D1, keeping A and C. Destroys carry.
-    fn move_ptr(&mut self, mut delta: i64) {
+    /// The number of nibbles it takes to move a pointer.
+    fn move_cost(delta: i64, dead: Option<Reg>) -> i64 {
+        let steps = 3 * ((delta.abs() + 15) / 16);
+        steps.min(match dead {
+            Some(Reg::C) => 15,
+            Some(Reg::A) => 19,
+            None => 21,
+        })
+    }
+
+    /// Moves D0 or D1, keeping A and C, except for the one that is `dead`.
+    /// Destroys carry.
+    pub fn move_ptr(&mut self, ptr: Ptr, delta: i64, dead: Option<Reg>) {
+        let name = if ptr == Ptr::D0 { "D0" } else { "D1" };
         let sign = if delta < 0 { '-' } else { '+' };
-        if delta.abs() > 16 * MAX_STEPS {
-            self.ops(&["R3=A", "R4=C", "AD1EX"]);
+        let mut state = self.state.clone();
+        if let Some((_, at)) = &mut state.d0
+            && ptr == Ptr::D0
+        {
+            *at += delta;
+        }
+        let c_free = self.c_free;
+        if Self::move_cost(delta, dead) < 3 * ((delta.abs() + 15) / 16) {
+            // The addition leaves the rest of A alone, and the second exchange
+            // restores its low digits.
+            let (save, restore) = match dead {
+                Some(Reg::C) => (None, None),
+                Some(Reg::A) => (Some("A=C A"), Some("C=A A")),
+                None => (Some("R4=C"), Some("C=R4")),
+            };
+            save.into_iter().for_each(|op| self.op(op));
             self.op(format_args!("LC(5) #{:X}", delta.abs()));
+            let exchange = format!("A{name}EX");
+            self.op(&exchange);
             self.op(format_args!("A=A{sign}C A"));
-            self.ops(&["D1=A", "A=R3", "C=R4"]);
-            return;
+            self.op(&exchange);
+            restore.into_iter().for_each(|op| self.op(op));
+            if let Some(reg) = dead {
+                state.regs[reg as usize] = Contents::default();
+            }
+            self.c_free = c_free && dead != Some(Reg::C);
+        } else {
+            let mut left = delta.abs();
+            while left > 0 {
+                self.op(format_args!("{name}={name}{sign} {}", left.min(16)));
+                left -= left.min(16);
+            }
         }
-        while delta != 0 {
-            let step = delta.abs().min(16);
-            self.op(format_args!("D1=D1{sign} {step}"));
-            delta -= step * delta.signum();
+        self.state = state;
+    }
+
+    /// After `reg` was set in a way that affects nothing else: restores what was
+    /// known before.
+    pub fn keep_other(&mut self, reg: Reg, before: State) {
+        let changed = self.state.regs[reg as usize].clone();
+        self.state = before;
+        self.state.regs[reg as usize] = changed;
+    }
+
+    /// After saving and restoring a register: what it held before is still true.
+    pub fn keep_value(&mut self, reg: Reg, before: State) {
+        self.state.regs[reg as usize] = before.regs[reg as usize].clone();
+    }
+
+    pub fn keep_values(&mut self, before: State) {
+        self.state.regs = before.regs;
+    }
+
+    /// Forgets what is known about slots in this frame range.
+    fn overwrite(&mut self, changed: (i64, i64)) {
+        for reg in &mut self.state.regs {
+            reg.slots.retain(|slot| !overlap(range(*slot), changed));
         }
+        if let Some((slot, _)) = self.state.d0
+            && overlap(range((slot, 4)), changed)
+        {
+            self.state.d0 = None;
+        }
+    }
+
+    /// Prepares for an access to this frame range through a pointer.
+    pub fn expose(&mut self, within: (i64, i64)) {
+        self.spill(within);
+        self.overwrite(within);
+        self.exposed_now.push(within);
+    }
+
+    /// Notes that this range has to exist in memory.
+    fn spill(&mut self, within: (i64, i64)) {
+        if within.0 >= VIRTUAL {
+            self.spilled.insert(within.0);
+        }
+    }
+
+    /// A register that holds the low `bytes` of a frame slot.
+    pub fn held(&self, offset: i64, bytes: u64) -> Option<Reg> {
+        [Reg::A, Reg::C].into_iter().find(|reg| {
+            let slots = &self.state.regs[*reg as usize].slots;
+            slots.iter().any(|s| s.0 == offset && s.1 >= bytes)
+        })
+    }
+
+    /// Whether everything above the low `bytes` of a register is zero.
+    pub fn is_clean(&self, reg: Reg, bytes: u64) -> bool {
+        self.state.regs[reg as usize].width <= bytes
+    }
+
+    /// States that everything above the low `bytes` of a register is zero.
+    pub fn assume_clean(&mut self, reg: Reg, bytes: u64) {
+        let width = &mut self.state.regs[reg as usize].width;
+        *width = bytes.min(*width);
+    }
+
+    pub fn copy_c_to_a(&mut self) {
+        self.transfer(Reg::A);
+    }
+
+    /// Sets one register to the other.
+    fn transfer(&mut self, to: Reg) {
+        let from = to.other();
+        self.op(format_args!("{to}={from} W"));
+        self.state.regs[to as usize] = self.state.regs[from as usize].clone();
     }
 
     /// Loads `bytes` (1 to 8) from the frame, zero-extended. Keeps the other
     /// register.
     pub fn load(&mut self, reg: Reg, offset: i64, bytes: u64) {
-        self.seek(offset);
-        if bytes < 8 {
-            self.op(format_args!("{reg}=0 W"));
-        }
-        self.op(format_args!("{reg}=DAT1 {}", 2 * bytes));
+        self.load_frame(reg, offset, bytes, true);
     }
 
+    /// The same, but what is above these bytes may be garbage.
+    pub fn load_raw(&mut self, reg: Reg, offset: i64, bytes: u64) {
+        self.load_frame(reg, offset, bytes, false);
+    }
+
+    fn load_frame(&mut self, reg: Reg, offset: i64, bytes: u64, clean: bool) {
+        for from in [reg, reg.other()] {
+            let state = &self.state.regs[from as usize];
+            let held = |s: &(i64, u64)| s.0 == offset && s.1 >= bytes;
+            if state.slots.iter().any(held) && (!clean || state.width <= bytes) {
+                if from != reg {
+                    self.transfer(reg);
+                }
+                if reg == Reg::C {
+                    self.c_free = false;
+                }
+                return;
+            }
+        }
+        if offset >= VIRTUAL {
+            self.spilled.insert(offset);
+            self.forget(reg);
+        } else {
+            self.seek(offset, Some(reg));
+            self.fetch(reg, "DAT1", bytes, clean);
+        }
+        self.state.regs[reg as usize].slots.push((offset, bytes));
+    }
+
+    /// Loads from where D0 or D1 points.
+    pub fn fetch(&mut self, reg: Reg, from: &str, bytes: u64, clean: bool) {
+        if clean && !self.is_clean(reg, bytes) {
+            self.op(format_args!("{reg}=0 W"));
+            self.state.regs[reg as usize].width = 0;
+        }
+        let clean = self.is_clean(reg, bytes);
+        self.op(format_args!("{reg}={from} {}", size(bytes)));
+        if clean {
+            self.state.regs[reg as usize].width = bytes;
+        }
+    }
+
+    /// Loads a pointer's low 20 bits, all that addresses need.
+    pub fn load_address(&mut self, reg: Reg, offset: i64) {
+        if self.held(offset, 4).is_some() || offset >= VIRTUAL {
+            self.load_raw(reg, offset, 4);
+        } else {
+            self.seek(offset, Some(reg));
+            self.op(format_args!("{reg}=DAT1 A"));
+        }
+    }
+
+    /// Stores into the frame, keeping both registers.
     pub fn store(&mut self, reg: Reg, offset: i64, bytes: u64) {
-        self.seek(offset);
-        self.op(format_args!("DAT1={reg} {}", 2 * bytes));
+        self.c_free &= reg != Reg::C;
+        let slot = (offset, bytes);
+        if offset < VIRTUAL {
+            let slots = &self.state.regs[reg as usize].slots;
+            if slots.iter().any(|s| s.0 == offset && s.1 >= bytes) {
+                return;
+            }
+            self.seek(offset, None);
+            self.op(format_args!("DAT1={reg} {}", size(bytes)));
+        }
+        self.overwrite(range(slot));
+        self.state.regs[reg as usize].slots.push(slot);
+    }
+
+    /// Points D1 at a frame slot before loading what is to be stored there, when
+    /// that costs less than afterwards.
+    pub fn prepare_store(&mut self, offset: i64) {
+        if offset < VIRTUAL {
+            self.seek(offset, None);
+        }
+    }
+
+    /// Copies values of up to 8 bytes between frame slots: from, to and size.
+    /// None may overwrite what another one reads.
+    pub fn copy_slots(&mut self, mut copies: Vec<(i64, i64, u64)>) {
+        // Many loads before as many stores means fewer moves between the places.
+        // Scratch registers are worth it if the places are not close.
+        copies.retain(|&(from, to, bytes)| {
+            if from == to {
+                return false;
+            }
+            let held = self.held(from, bytes);
+            if let Some(reg) = held {
+                self.store(reg, to, bytes);
+            }
+            held.is_none()
+        });
+        let far = |(from, to, _): &(i64, i64, u64)| *to < VIRTUAL && (from - to).abs() > 16;
+        let batch = if copies.iter().all(far) { 6 } else { 2 };
+        for batch in copies.chunks(batch) {
+            let scratch = batch.len().saturating_sub(2);
+            for (i, &(from, to, bytes)) in batch.iter().enumerate() {
+                let reg = if i == scratch + 1 { Reg::C } else { Reg::A };
+                self.load_frame(reg, from, bytes, to >= VIRTUAL);
+                if i < scratch {
+                    self.op(format_args!("R{i}=A"));
+                }
+            }
+            for (i, &(_, to, bytes)) in batch.iter().enumerate().skip(scratch) {
+                let reg = if i == scratch + 1 { Reg::C } else { Reg::A };
+                self.store(reg, to, bytes);
+            }
+            // In the opposite order, because D1 is at the last one's end now.
+            for (i, &(_, to, bytes)) in batch.iter().enumerate().take(scratch).rev() {
+                self.c_free = true;
+                self.op(format_args!("A=R{i}"));
+                self.store(Reg::A, to, bytes);
+            }
+        }
     }
 
     /// Sets C to a constant. Keeps carry.
     pub fn const_c(&mut self, value: u64) {
+        self.c_free = false;
         let nibbles = (64 - value.leading_zeros()).div_ceil(4);
-        if nibbles < 16 {
+        let old = &self.state.regs[Reg::C as usize];
+        if old.constant == Some(value) {
+            return;
+        }
+        let known = old
+            .constant
+            .is_some_and(|old| old.checked_shr(4 * nibbles).unwrap_or(0) == 0);
+        if value == 0 || nibbles < 16 && !known && 2 * old.width > nibbles.into() {
             self.op("C=0 W");
         }
         if nibbles > 0 {
             self.op(format_args!("LC({nibbles}) #{value:X}"));
         }
+        self.state.regs[Reg::C as usize] = Contents {
+            width: nibbles.div_ceil(2).into(),
+            slots: vec![],
+            constant: Some(value),
+        };
+    }
+
+    /// Sets the low byte of C, and leaves the rest alone.
+    pub fn const_byte(&mut self, value: u8) {
+        self.op(format_args!("LC(2) #{value:02X}"));
+    }
+
+    /// Sets C to the byte address of a symbol, plus an offset in bytes.
+    pub fn symbol_c(&mut self, symbol: &str, offset: u64) {
+        if !self.is_clean(Reg::C, 2) {
+            self.op("C=0 W");
+        }
+        self.op(format_args!(".loadpointer {symbol}+{offset}"));
+        self.forget(Reg::C);
+        self.assume_clean(Reg::C, 3);
     }
 
     /// `A = A op C` on the low `bytes`, leaving the rest of A alone. Carry says
     /// whether the unsigned operation overflowed.
     pub fn narrow(&mut self, op: char, bytes: u64) {
-        self.op(format_args!("P= {}", 2 * bytes - 1));
-        self.op(format_args!("A=A{op}C WP"));
-        self.op("P= 0");
+        self.on_low_bytes(&format!("A=A{op}C"), bytes);
+    }
+
+    /// Emits an operation that changes A, but only for the low `bytes`.
+    pub fn on_low_bytes(&mut self, op: &str, bytes: u64) {
+        let width = self.state.regs[Reg::A as usize].width;
+        match bytes {
+            1 => self.op(format_args!("{op} B")),
+            8 => self.op(format_args!("{op} W")),
+            _ => {
+                self.op(format_args!("P= {}", 2 * bytes - 1));
+                self.op(format_args!("{op} WP"));
+                self.op("P= 0");
+            }
+        }
+        self.assume_clean(Reg::A, width.max(bytes));
+    }
+
+    /// Emits an operation that changes A, for a result of `bytes` bytes. What is
+    /// above may become garbage, unless `clean` is set.
+    pub fn compute(&mut self, op: &str, bytes: u64) {
+        if self.clean || bytes == 1 {
+            self.on_low_bytes(op, bytes);
+        } else {
+            self.op(format_args!("{op} W"));
+        }
     }
 
     /// `A = A ^ C`, destroying B. The CPU has no exclusive or.
     pub fn xor(&mut self) {
-        self.ops(&["B=A W", "B=B&C W", "A=A!C W", "A=A-B W"]);
+        let width = [Reg::A, Reg::C].map(|r| self.state.regs[r as usize].width);
+        self.call_shared("xor", |out| {
+            out.ops(&["B=A W", "B=B&C W", "A=A!C W", "A=A-B W"]);
+        });
+        self.assume_clean(Reg::A, width[0].max(width[1]));
     }
 
     /// `A = A * C`, destroying B and C.
     pub fn multiply(&mut self) {
+        self.call_shared("multiply", Self::multiply_inline);
+    }
+
+    fn multiply_inline(&mut self) {
         let (again, skip, end) = (self.new_label(), self.new_label(), self.new_label());
         self.ops(&["B=A W", "A=0 W"]);
         self.label(&again);
@@ -180,6 +648,11 @@ impl Emitter {
 
     /// Sets C to the number of bits set in A, destroying A.
     pub fn count_ones(&mut self) {
+        self.call_shared("count_ones", Self::count_ones_inline);
+        self.assume_clean(Reg::C, 1);
+    }
+
+    fn count_ones_inline(&mut self) {
         let (again, end) = (self.new_label(), self.new_label());
         self.op("C=0 W");
         self.label(&again);
@@ -194,8 +667,13 @@ impl Emitter {
     /// Sets C to the number of zeros above the highest bit set in A, a number
     /// of `bytes` bytes. Destroys A.
     pub fn leading_zeros(&mut self, bytes: u64) {
-        let (again, end) = (self.new_label(), self.new_label());
         self.const_c(8 * bytes);
+        self.call_shared("leading_zeros", Self::leading_zeros_inline);
+        self.assume_clean(Reg::C, 1);
+    }
+
+    fn leading_zeros_inline(&mut self) {
+        let (again, end) = (self.new_label(), self.new_label());
         self.label(&again);
         self.branch_if("?A=0 W", &end);
         self.ops(&["ASRB", "C=C-1 B"]);
@@ -216,6 +694,48 @@ impl Emitter {
     /// Divides A by C, both unsigned and of `bytes` bytes: the quotient goes to
     /// A, the remainder to C. Destroys B and D.
     pub fn divide(&mut self, bytes: u64) {
+        let clean = [Reg::A, Reg::C].map(|reg| self.is_clean(reg, bytes));
+        self.call_shared(&format!("divide{bytes}"), |out| out.divide_inline(bytes));
+        if clean == [true, true] {
+            self.assume_clean(Reg::A, bytes);
+            self.assume_clean(Reg::C, bytes);
+        }
+    }
+
+    /// Shifts A left by the number of bits in B's low byte, which it destroys.
+    pub fn shift_left(&mut self) {
+        self.call_shared("shift_left", |out| out.shift_loop(&["A=A+A W"]));
+    }
+
+    /// The same to the right.
+    pub fn shift_right(&mut self) {
+        let width = self.state.regs[Reg::A as usize].width;
+        self.call_shared("shift_right", |out| out.shift_loop(&["ASRB"]));
+        self.assume_clean(Reg::A, width);
+    }
+
+    /// The same for a signed value whose sign bit has been flipped. C contains
+    /// only that bit.
+    pub fn shift_right_signed(&mut self) {
+        self.call_shared("shift_right_signed", |out| {
+            // Undo the flip by subtracting the sign bit's shifted position.
+            out.op("D=C W");
+            out.shift_loop(&["ASRB", "DSRB"]);
+            out.ops(&["C=D W", "A=A-C W"]);
+        });
+    }
+
+    fn shift_loop(&mut self, step: &[&str]) {
+        let (again, end) = (self.new_label(), self.new_label());
+        self.label(&again);
+        self.op("B=B-1 B");
+        self.op(format_args!("GOC {end}"));
+        self.ops(step);
+        self.op(format_args!("GOTO {again}"));
+        self.label(&end);
+    }
+
+    fn divide_inline(&mut self, bytes: u64) {
         let [again, zero, subtract, next, large, end] = [(); 6].map(|()| self.new_label());
         // Bits leave A at the top and enter the remainder in C, while quotient
         // bits enter A at the bottom.
@@ -246,14 +766,22 @@ impl Emitter {
         self.label(&end);
     }
 
-    /// Sets C to 1 if `test` holds, else to 0.
+    /// Sets C to 1 if `test` holds, else to 0. Keeps A.
     pub fn test_to_c(&mut self, test: &str) {
-        let (yes, end) = (self.new_label(), self.new_label());
-        self.branch_if(test, &yes);
+        // The jump goes to the next instruction, because all it is there for is
+        // that tests set carry.
+        let (next, end) = (self.new_label(), self.new_label());
+        self.branch_if(test, &next);
+        self.label_after_c(&next);
         self.op("C=0 W");
-        self.op(format_args!("GOTO {end}"));
-        self.label(&yes);
-        self.const_c(1);
-        self.label(&end);
+        self.carry_to_c(&end);
+    }
+
+    /// Adds carry to C, which is 0.
+    pub fn carry_to_c(&mut self, end: &str) {
+        self.op(format_args!("GONC {end}"));
+        self.op("C=C+1 A");
+        self.label_after_c(end);
+        self.assume_clean(Reg::C, 1);
     }
 }

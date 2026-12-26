@@ -1,5 +1,6 @@
 //! Constants and statics, which become data objects next to the code.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use rustc_abi::{HasDataLayout, Size};
@@ -26,6 +27,8 @@ pub struct Data<'tcx> {
     names: FxHashMap<AllocId, String>,
     /// Named, but not yet written.
     todo: Vec<AllocId>,
+    /// Routines that the code calls, by name.
+    pub shared: BTreeMap<String, String>,
 }
 
 impl<'tcx> Data<'tcx> {
@@ -34,6 +37,7 @@ impl<'tcx> Data<'tcx> {
             tcx,
             names: FxHashMap::default(),
             todo: vec![],
+            shared: BTreeMap::new(),
         }
     }
 
@@ -89,6 +93,9 @@ impl<'tcx> Data<'tcx> {
     /// Writes the constants that code and statics referred to, and those that
     /// these refer to in turn.
     pub fn finish(mut self, asm: &mut String) {
+        for (name, body) in &self.shared {
+            write!(asm, ".shared {name}\n{body}").unwrap();
+        }
         while let Some(id) = self.todo.pop() {
             let alloc = self.tcx.global_alloc(id).unwrap_memory();
             writeln!(asm, ".local {}", self.names[&id]).unwrap();

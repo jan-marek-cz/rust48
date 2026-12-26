@@ -1,21 +1,27 @@
 //! Lowers the MIR of one function.
 //!
-//! Every local lives in the frame, in its rustc layout. The frame grows down:
-//! the return value is right below the caller's stack pointer, followed by the
+//! Locals live in the frame, in their rustc layout. The frame grows down: the
+//! return value is right below the caller's stack pointer, followed by the
 //! arguments and the other locals, so that a caller can find the first two
 //! without knowing anything else about the function.
+//!
+//! A local gets no slot if every use finds its value still in a register. That
+//! is found out by trying: the code is generated as if it were so for all that
+//! might qualify, and again with slots for those where it was not.
 //!
 //! `#[track_caller]` functions get a pointer to the caller's location as a hidden
 //! last argument.
 
 use rustc_abi::{ExternAbi, FieldIdx, Primitive, Signedness, TagEncoding, VariantIdx, Variants};
 use rustc_index::IndexVec;
+use rustc_index::bit_set::DenseBitSet;
 use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::traversal::mono_reachable_as_bitset;
+use rustc_middle::mir::visit::{PlaceContext, Visitor};
 use rustc_middle::mir::{
-    AggregateKind, AssertKind, BasicBlock, BinOp, Body, CastKind, ConstValue, Local,
-    NonDivergingIntrinsic, Operand, Place, PlaceElem, Rvalue, SourceInfo, Statement, StatementKind,
-    Terminator, TerminatorKind, UnOp,
+    AggregateKind, AssertKind, BasicBlock, BasicBlockData, BinOp, Body, CastKind, ConstValue,
+    Local, Location, NonDivergingIntrinsic, Operand, Place, PlaceElem, Rvalue, SourceInfo,
+    Statement, StatementKind, TerminatorKind, UnOp,
 };
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::layout::{LayoutCx, TyAndLayout};
@@ -23,7 +29,8 @@ use rustc_middle::ty::{self, Instance, InstanceKind, ShimKind, Ty, TyCtxt};
 use rustc_span::Spanned;
 
 use crate::data::{Address, Data};
-use crate::emit::{Emitter, Reg};
+use crate::emit::{Emitter, Reg, State, VIRTUAL, opposite};
+use crate::frame::{Locals, Order, has_no_effect, unused_locals};
 use crate::place::{Base, Slot};
 
 /// Defined by the runtime. Never returns.
@@ -50,14 +57,36 @@ pub struct Lowering<'a, 'tcx> {
     /// Holds the address for a call's result while the call runs.
     result_address: i64,
     frame: i64,
-    /// Whether the function calls others, and so has a return address slot.
-    calls: bool,
+    /// Where a function that calls others and returns keeps its return address.
+    return_slot: Option<i64>,
+    live_in: IndexVec<BasicBlock, DenseBitSet<Local>>,
+    /// Locals that do not matter.
+    unused: DenseBitSet<Local>,
+    /// Where calls want their arguments and results: locals that are used for
+    /// that, and frame offsets.
+    wishes: Vec<(Local, i64)>,
+    /// How many jumps to each block there are.
+    jumps: IndexVec<BasicBlock, usize>,
+    /// What is known at the start of the blocks that have been jumped to.
+    starts: IndexVec<BasicBlock, Option<State>>,
+    /// Whether the code jumps to the panic at its end.
+    panics: bool,
+    /// Whether what is above a loaded operand may be garbage.
+    raw: bool,
     pub out: Emitter,
+}
+
+/// A condition that is computed by a test, for the end of the block to use.
+struct Condition {
+    test: String,
+    /// The value of the local that the block branches on if the test holds, and
+    /// if it does not.
+    values: (u128, u128),
 }
 
 /// What an operand is.
 #[derive(Clone)]
-enum Value<'tcx> {
+pub enum Value<'tcx> {
     /// Bits, and size in bytes.
     Number(u128, u64),
     /// A constant pointer, and the length for one to a slice.
@@ -75,6 +104,19 @@ pub struct Int {
 impl Int {
     fn sign_bit(self) -> u64 {
         1 << (8 * self.bytes - 1)
+    }
+}
+
+/// The test for an unsigned comparison of A and C.
+fn test(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Eq => "?A=C W",
+        BinOp::Ne => "?A#C W",
+        BinOp::Lt => "?A<C W",
+        BinOp::Le => "?A<=C W",
+        BinOp::Gt => "?A>C W",
+        BinOp::Ge => "?A>=C W",
+        _ => unreachable!("{op:?} is not a comparison"),
     }
 }
 
@@ -102,85 +144,223 @@ pub fn lower<'tcx>(
         location: None,
         result_address: 0,
         frame: 0,
-        calls: body.basic_blocks.iter().any(|block| {
-            let end = &block.terminator.kind;
-            !block.is_cleanup
-                && matches!(
-                    end,
-                    TerminatorKind::Call { .. } | TerminatorKind::Drop { .. }
-                )
-        }),
+        return_slot: None,
+        live_in: IndexVec::new(),
+        unused: DenseBitSet::new_empty(body.local_decls.len()),
+        wishes: vec![],
+        jumps: IndexVec::from_elem(0, &body.basic_blocks),
+        starts: IndexVec::new(),
+        panics: false,
+        raw: false,
         out: Emitter::default(),
     };
 
-    let mut depths = IndexVec::<Local, i64>::new();
+    // Constants can rule out blocks for these generic arguments. What only they
+    // use is never compiled, so they must not refer to it.
+    let reachable = mono_reachable_as_bitset(body, tcx, instance);
+    let mut blocks = DenseBitSet::new_empty(body.basic_blocks.len());
+    let mut todo = vec![BasicBlock::ZERO];
+    while let Some(block) = todo.pop() {
+        if !blocks.insert(block) {
+            continue;
+        }
+        for next in fx.successors(&body.basic_blocks[block]) {
+            assert!(reachable.contains(next), "a jump to an unreachable block");
+            fx.jumps[next] += 1;
+            todo.push(next);
+        }
+    }
+    let ends = || blocks.iter().map(|b| &body.basic_blocks[b].terminator.kind);
+    let calls = ends().any(|end| {
+        matches!(
+            end,
+            TerminatorKind::Call { .. } | TerminatorKind::Drop { .. }
+        )
+    });
+    let returns = ends().any(|end| matches!(end, TerminatorKind::Return));
+    let results_elsewhere = ends().any(|end| match end {
+        TerminatorKind::Call { destination, .. } => destination
+            .projection
+            .iter()
+            .any(|elem| matches!(elem, PlaceElem::Deref | PlaceElem::Index(_))),
+        _ => false,
+    });
+
+    fx.unused = unused_locals(body, &blocks);
+
+    // The return value and the arguments have fixed places.
     let mut depth = 0;
+    let mut fixed = vec![];
+    let mut reserved = vec![];
     let mut location = None;
     // Some functions want the arguments of a closure as a tuple. Calls pass its
     // fields as separate arguments, so these have to be put together.
     let mut spread = vec![];
-    for (local, decl) in body.local_decls.iter_enumerated() {
-        let ty = fx.mono(decl.ty);
+    let mut add = |size: i64| {
+        depth += size;
+        (depth - size, depth)
+    };
+    for local in (0..=body.arg_count).map(Local::from_usize) {
+        let ty = fx.mono(body.local_decls[local].ty);
         if body.spread_arg == Some(local) {
             for field in ty.tuple_fields() {
-                depth += fx.slot_size(field)?;
-                spread.push(depth);
+                let slot = add(fx.slot_size(field)?);
+                spread.push(slot.1);
+                reserved.push(slot);
             }
             // The tuple's own slot is added below, after the last argument.
-            depths.push(0);
         } else {
-            depth += fx.slot_size(ty)?;
-            depths.push(depth);
-        }
-        if local.as_usize() == body.arg_count {
-            if instance.def.requires_caller_location(tcx) {
-                depth += RETURN_SLOT;
-                location = Some(depth);
-            }
-            if let Some(tuple) = body.spread_arg {
-                depth += fx.slot_size(fx.mono(body.local_decls[tuple].ty))?;
-                depths[tuple] = depth;
-            }
+            fixed.push((local, add(fx.slot_size(ty)?)));
         }
     }
-    // The result address, and the return address below it.
-    fx.frame = depth + if fx.calls { 2 * RETURN_SLOT } else { 0 };
-    fx.result_address = RETURN_SLOT;
-    fx.slots = depths.iter().map(|depth| fx.frame - depth).collect();
-    fx.location = location.map(|depth| fx.frame - depth);
-
-    fx.out.enter(fx.frame, fx.calls);
+    if instance.def.requires_caller_location(tcx) {
+        let slot = add(RETURN_SLOT);
+        location = Some(slot.1);
+        reserved.push(slot);
+    }
     if let Some(tuple) = body.spread_arg {
-        let tuple = fx.place(tuple.into())?;
-        for (i, depth) in spread.iter().enumerate() {
-            let layout = fx.field(tuple.layout, i);
-            let field = tuple.part(tuple.layout.fields.offset(i).bytes(), layout);
-            let from = Slot::frame(fx.frame - depth, layout);
-            fx.out.copy_place(&from, &field, layout.size.bytes());
-        }
-        fx.out.home();
+        let ty = fx.mono(body.local_decls[tuple].ty);
+        fixed.push((tuple, add(fx.slot_size(ty)?)));
     }
-    // Constants can rule out blocks for these generic arguments. What only they
-    // use is never compiled, so they must not refer to it.
-    let reachable = mono_reachable_as_bitset(body, tcx, instance);
-    // Panics abort, so cleanup blocks are never reached.
-    let mut blocks = body
-        .basic_blocks
-        .iter_enumerated()
-        .filter(|(_, b)| !b.is_cleanup)
-        .peekable();
-    while let Some((block, data)) = blocks.next() {
-        fx.out.label(label(block));
-        if !reachable.contains(block) {
-            fx.out.op(format_args!("GOVLNG {PANIC}"));
+
+    let mut internal = |needed: bool| {
+        needed.then(|| {
+            let slot = add(RETURN_SLOT);
+            reserved.push(slot);
+            slot.1
+        })
+    };
+    let return_slot = internal(calls && returns);
+    let result_address = internal(results_elsewhere);
+
+    // The others are placed as needed.
+    let mut mentioned = DenseBitSet::new_empty(body.local_decls.len());
+    let mut sizes = IndexVec::from_elem(0, &body.local_decls);
+    for block in blocks.iter() {
+        let data = &body.basic_blocks[block];
+        for (statement_index, statement) in data.statements.iter().enumerate() {
+            if !fx.is_nop(statement) {
+                let location = Location {
+                    block,
+                    statement_index,
+                };
+                Mentioned(&mut mentioned).visit_statement(statement, location);
+            }
+        }
+        let location = body.terminator_loc(block);
+        Mentioned(&mut mentioned).visit_terminator(&data.terminator, location);
+    }
+    let mut small = DenseBitSet::new_empty(body.local_decls.len());
+    for (local, _) in &fixed {
+        mentioned.insert(*local);
+    }
+    for local in mentioned.iter() {
+        let ty = fx.mono(body.local_decls[local].ty);
+        sizes[local] = fx.slot_size(ty)?;
+        if fx.layout(ty)?.size.bytes() <= 8 {
+            small.insert(local);
+        }
+    }
+    let locals = Locals::new(tcx, body, &blocks, &small);
+    fx.live_in = locals.live_in.clone();
+
+    // What several jumps to a block have to agree on must be in memory.
+    let mut in_memory = locals.borrowed.clone();
+    for block in blocks.iter().filter(|block| fx.jumps[*block] != 1) {
+        in_memory.union(&locals.live_in[block]);
+    }
+    in_memory.union(&locals.live_in[BasicBlock::ZERO]);
+    for (local, _) in &fixed {
+        in_memory.insert(*local);
+        mentioned.remove(*local);
+    }
+    let mut order = Order::ALL[0];
+    let mut best: Option<Emitter> = None;
+    let mut below = vec![];
+    loop {
+        let wanted = mentioned.iter().filter(|local| {
+            in_memory.contains(*local) && !below.iter().any(|(other, _)| other == local)
+        });
+        let wanted = wanted
+            .map(|local| (local, sizes[local]))
+            .collect::<Vec<_>>();
+        let empty = |(_, size): &(Local, i64)| *size == 0;
+        let (none, wanted): (Vec<_>, Vec<_>) = wanted.into_iter().partition(empty);
+        let (depths, size) = locals.place(order, fixed.clone(), &reserved, wanted);
+        fx.frame = size;
+        let mut next = VIRTUAL;
+        fx.slots = depths
+            .iter_enumerated()
+            .map(|(local, depth)| {
+                depth.map_or_else(
+                    || {
+                        next += sizes[local] + 2;
+                        next - sizes[local] - 2
+                    },
+                    |depth| size - depth,
+                )
+            })
+            .collect();
+        for (local, _) in none {
+            fx.slots[local] = 0;
+        }
+        for (local, offset) in &below {
+            fx.slots[*local] = *offset;
+        }
+        fx.wishes.clear();
+        fx.location = location.map(|depth| size - depth);
+        fx.return_slot = return_slot.map(|depth| size - depth);
+        fx.result_address = result_address.map_or(0, |depth| size - depth);
+        fx.out.exposed = locals
+            .borrowed
+            .iter()
+            .filter(|local| sizes[*local] > 0 && depths[*local].is_some())
+            .map(|local| (fx.slots[local], fx.slots[local] + sizes[local]))
+            .collect();
+        fx.function(&spread)?;
+        let out = std::mem::take(&mut fx.out);
+        if out.spilled.is_empty() {
+            if best.is_none() {
+                // Now it is known which locals have to be in memory.
+                fx.wishes.retain(|(local, _)| mentioned.contains(*local));
+                below = locals.below_frame(&fx.wishes, &sizes);
+                best = Some(out);
+                if !below.is_empty() {
+                    continue;
+                }
+            } else if best.as_ref().is_some_and(|best| out.size < best.size) {
+                best = Some(out);
+            }
+        } else if best.is_none() {
+            let before = in_memory.count();
+            for offset in out.spilled {
+                // The last one that starts at or before this offset.
+                let starts = fx.slots.iter_enumerated().filter(|(_, at)| **at <= offset);
+                let (local, _) = starts.max_by_key(|(_, at)| **at).expect("a local");
+                in_memory.insert(local);
+            }
+            assert!(in_memory.count() > before, "no progress");
             continue;
         }
-        for statement in &data.statements {
-            fx.statement(statement)?;
-        }
-        fx.terminator(&data.terminator, blocks.peek().map(|b| b.0))?;
+        // It works. See if another order of the slots gives shorter code.
+        let next = Order::ALL.iter().skip_while(|o| **o != order).nth(1);
+        let Some(next) = next else { break };
+        order = *next;
     }
-    Ok(fx.out.finish())
+    let (text, shared) = best.expect("the loop only ends with a result").finish();
+    fx.data.shared.extend(shared);
+    Ok(text)
+}
+
+/// Collects the locals that the code of a block refers to.
+struct Mentioned<'a>(&'a mut DenseBitSet<Local>);
+
+impl<'tcx> Visitor<'tcx> for Mentioned<'_> {
+    fn visit_local(&mut self, local: Local, context: PlaceContext, _: Location) {
+        if context.is_use() {
+            self.0.insert(local);
+        }
+    }
 }
 
 fn label(block: BasicBlock) -> String {
@@ -188,6 +368,246 @@ fn label(block: BasicBlock) -> String {
 }
 
 impl<'tcx> Lowering<'_, 'tcx> {
+    /// Generates the function's code, for the current choice of slots.
+    fn function(&mut self, spread: &[i64]) -> Result<()> {
+        let body = self.body;
+        self.panics = false;
+        self.starts = IndexVec::from_elem(None, &body.basic_blocks);
+        self.out.enter(self.frame, self.return_slot);
+        self.out.new_statement();
+        if let Some(tuple) = body.spread_arg {
+            let tuple = self.place(tuple.into())?;
+            for (i, depth) in spread.iter().enumerate() {
+                let layout = self.field(tuple.layout, i);
+                let field = tuple.part(tuple.layout.fields.offset(i).bytes(), layout);
+                let from = Slot::frame(self.frame - depth, layout);
+                self.out.copy_place(&from, &field, layout.size.bytes());
+            }
+        }
+        if self.jumps[BasicBlock::ZERO] > 0 {
+            self.starts[BasicBlock::ZERO] = Some(State::cursor_only(self.out.cursor()));
+        } else {
+            self.starts[BasicBlock::ZERO] = Some(self.out.state.clone());
+        }
+        // Continue with the block that the last one ends with a jump to, if
+        // possible, because that jump then takes no code.
+        let mut done = DenseBitSet::new_empty(body.basic_blocks.len());
+        let mut todo = vec![BasicBlock::ZERO];
+        while let Some(block) = todo.pop() {
+            if !done.insert(block) {
+                continue;
+            }
+            let start = self.starts[block].clone().expect("jumped to before");
+            self.out.block(label(block), start);
+            let data = &body.basic_blocks[block];
+            self.block(data)?;
+            let next = self.successors(data);
+            todo.extend(next.into_iter().filter(|next| !done.contains(*next)));
+        }
+        if self.panics {
+            self.out.label(".panic");
+            self.out.op(format_args!("GOVLNG {PANIC}"));
+        }
+        Ok(())
+    }
+
+    fn is_nop(&self, statement: &Statement<'tcx>) -> bool {
+        has_no_effect(statement, &self.unused)
+    }
+
+    /// Whether nothing but undefined behavior leads to a block.
+    fn is_impossible(&self, block: BasicBlock) -> bool {
+        let data = &self.body.basic_blocks[block];
+        data.statements.iter().all(|s| self.is_nop(s))
+            && matches!(data.terminator.kind, TerminatorKind::Unreachable)
+    }
+
+    /// Where a switch goes: values with their targets, and all other values.
+    fn arms(&self, data: &BasicBlockData<'tcx>) -> (Vec<(u128, BasicBlock)>, Option<BasicBlock>) {
+        let TerminatorKind::SwitchInt { targets, .. } = &data.terminator.kind else {
+            unreachable!("not a switch");
+        };
+        let mut known = data.mono_successors(self.tcx, self.instance);
+        if let (Some(only), None) = (known.next(), known.next()) {
+            return (vec![], Some(only));
+        }
+        let mut arms: Vec<_> = targets.iter().collect();
+        arms.retain(|(_, target)| !self.is_impossible(*target));
+        let mut otherwise = Some(targets.otherwise());
+        if self.is_impossible(targets.otherwise()) {
+            otherwise = arms.pop().map(|(_, target)| target);
+        }
+        (arms, otherwise)
+    }
+
+    /// The blocks that the code for this one jumps to. The last jump is to the
+    /// last one.
+    fn successors(&self, data: &BasicBlockData<'tcx>) -> Vec<BasicBlock> {
+        match &data.terminator.kind {
+            TerminatorKind::SwitchInt { .. } => {
+                let (arms, otherwise) = self.arms(data);
+                arms.iter().map(|arm| arm.1).chain(otherwise).collect()
+            }
+            TerminatorKind::Goto { target, .. }
+            | TerminatorKind::Assert { target, .. }
+            | TerminatorKind::Drop { target, .. } => vec![*target],
+            TerminatorKind::Call { target, .. } => target.iter().copied().collect(),
+            _ => vec![],
+        }
+    }
+
+    fn block(&mut self, data: &BasicBlockData<'tcx>) -> Result<()> {
+        let last = data.statements.iter().rposition(|s| !self.is_nop(s));
+        for (i, statement) in data.statements.iter().enumerate() {
+            if self.is_nop(statement) {
+                continue;
+            }
+            self.out.new_statement();
+            if Some(i) == last
+                && let Some(condition) = self.condition(statement, data)?
+            {
+                return self.branch_on(&condition, data);
+            }
+            self.statement(statement)?;
+        }
+        self.out.new_statement();
+        self.terminator(data)
+    }
+
+    /// Computes the value of this statement as a condition, if only the end of
+    /// the block needs it.
+    fn condition(
+        &mut self,
+        statement: &Statement<'tcx>,
+        data: &BasicBlockData<'tcx>,
+    ) -> Result<Option<Condition>> {
+        let (StatementKind::Assign(assign), Some(operand)) = (
+            &statement.kind,
+            match &data.terminator.kind {
+                TerminatorKind::SwitchInt { discr, .. } => Some(discr),
+                TerminatorKind::Assert { cond, .. } => Some(cond),
+                _ => None,
+            },
+        ) else {
+            return Ok(None);
+        };
+        let (dest, value) = &**assign;
+        let Some(dest) = dest.as_local() else {
+            return Ok(None);
+        };
+        // Locals without a slot are only used where their value is known, so
+        // nothing after a jump can need this one unless it is live there.
+        if operand.place().and_then(|place| place.as_local()) != Some(dest)
+            || self.slots[dest] < VIRTUAL
+            || (self.successors(data).iter()).any(|next| self.live_in[*next].contains(dest))
+        {
+            return Ok(None);
+        }
+        match value {
+            Rvalue::BinaryOp(op, operands) if is_comparison(*op) && *op != BinOp::Cmp => {
+                let (left, right) = &**operands;
+                let ty = self.operand_ty(left);
+                let size = self.layout(ty)?.size.bytes();
+                if size > 8 || ty.is_any_ptr() && size > 4 && !matches!(op, BinOp::Eq | BinOp::Ne) {
+                    return Ok(None);
+                }
+                let int = self.int(ty)?;
+                let test = self.comparison(*op, int, left, right)?;
+                Ok(Some(Condition {
+                    test,
+                    values: (1, 0),
+                }))
+            }
+            Rvalue::Discriminant(place) => {
+                let place = self.place(*place)?;
+                self.option_test(&place)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Ends a block according to a condition.
+    fn branch_on(&mut self, condition: &Condition, data: &BasicBlockData<'tcx>) -> Result<()> {
+        let test = &condition.test;
+        if let TerminatorKind::Assert {
+            expected, target, ..
+        } = &data.terminator.kind
+        {
+            let test = if *expected {
+                opposite(test)
+            } else {
+                test.clone()
+            };
+            self.panic_if(&test);
+            self.goto(*target);
+            return Ok(());
+        }
+        let (arms, otherwise) = self.arms(data);
+        let find = |value| {
+            let arm = arms.iter().find(|arm| arm.0 == value);
+            arm.map(|arm| arm.1).or(otherwise)
+        };
+        let (yes, no) = (find(condition.values.0), find(condition.values.1));
+        match (yes, no) {
+            (Some(yes), Some(no)) if yes == no => self.goto(yes),
+            // End with the jump that `successors` expects to be last.
+            (Some(yes), Some(no)) if Some(yes) == otherwise => {
+                self.jump(no, Some(&opposite(test)));
+                self.goto(yes);
+            }
+            (Some(yes), Some(no)) => {
+                self.jump(yes, Some(test));
+                self.goto(no);
+            }
+            _ => self.panic(),
+        }
+        // The other blocks cannot be reached from here, but others may expect
+        // that they have been.
+        for next in self.successors(data) {
+            self.start(next);
+        }
+        Ok(())
+    }
+
+    /// Records what is known when jumping to a block, unless an earlier jump did.
+    fn start(&mut self, target: BasicBlock) {
+        if self.starts[target].is_none() {
+            self.starts[target] = Some(if self.jumps[target] == 1 {
+                self.out.state.clone()
+            } else {
+                State::cursor_only(self.out.cursor())
+            });
+        }
+    }
+
+    /// Jumps to a block, if `test` holds.
+    fn jump(&mut self, target: BasicBlock, test: Option<&str>) {
+        if let Some(start) = &self.starts[target] {
+            let cursor = start.cursor;
+            self.out.seek(cursor, None);
+        }
+        self.start(target);
+        let label = label(target);
+        match test {
+            Some(test) => self.out.op(format_args!(".branch {label} {test}")),
+            None => self.out.op(format_args!(".jump {label}")),
+        }
+    }
+
+    fn goto(&mut self, target: BasicBlock) {
+        self.jump(target, None);
+    }
+
+    fn panic_if(&mut self, test: &str) {
+        self.panics = true;
+        self.out.op(format_args!(".branch .panic {test}"));
+    }
+
+    pub fn panic(&mut self) {
+        self.panics = true;
+        self.out.op(".jump .panic");
+    }
+
     pub fn typing_env(&self) -> ty::TypingEnv<'tcx> {
         ty::TypingEnv::fully_monomorphized()
     }
@@ -356,25 +776,64 @@ impl<'tcx> Lowering<'_, 'tcx> {
         match self.value(operand)? {
             Value::Place(slot) => {
                 let bytes = slot.layout.size.bytes();
-                self.out.load_place(reg, &slot, bytes);
+                if self.raw {
+                    self.out.load_place_raw(reg, &slot, bytes);
+                } else {
+                    self.out.load_place(reg, &slot, bytes);
+                }
                 return Ok(());
             }
             Value::Number(bits, _) => self.out.const_c(bits as u64),
-            Value::Pointer(symbol, offset, None) => self.symbol_c(&symbol, offset),
+            Value::Pointer(symbol, offset, None) => self.out.symbol_c(&symbol, offset),
             Value::Pointer(_, _, Some(_)) => return Err("arithmetic on a slice pointer".into()),
         }
         if reg == Reg::A {
-            self.out.op("A=C W");
+            self.out.copy_c_to_a();
         }
         Ok(())
     }
 
-    /// Sets C to a pointer to a symbol.
-    fn symbol_c(&mut self, symbol: &str, offset: u64) {
-        self.out.op("C=0 W");
-        self.out.op(format_args!("LC(5) {symbol}+{}", 2 * offset));
-        // Pointers hold byte addresses.
-        self.out.op("CSRB");
+    /// Loads A and C.
+    fn load_both(&mut self, left: &Operand<'tcx>, right: &Operand<'tcx>) -> Result<()> {
+        // Loading A must not destroy the right operand.
+        if self.is_held(right, Reg::A)
+            && let Value::Place(slot) = self.value(left)?
+            && Emitter::loading_keeps_c(&slot)
+        {
+            self.load(Reg::C, right)?;
+            return self.load(Reg::A, left);
+        }
+        self.load(Reg::A, left)?;
+        self.load(Reg::C, right)
+    }
+
+    /// Loads A and C for an operation that computes each bit of the result only
+    /// from that bit and lower ones. So the rest may be garbage, if it also may
+    /// be in the result.
+    fn load_operands(&mut self, left: &Operand<'tcx>, right: &Operand<'tcx>) -> Result<()> {
+        self.raw = !self.out.clean;
+        let result = self.load_both(left, right);
+        self.raw = false;
+        result
+    }
+
+    /// Whether this register is the only one that holds an operand.
+    fn is_held(&self, operand: &Operand<'tcx>, reg: Reg) -> bool {
+        let slot = operand.place().and_then(|place| self.place(place).ok());
+        slot.is_some_and(|slot| {
+            let bytes = slot.layout.size.bytes();
+            slot.frame_offset()
+                .is_some_and(|at| self.out.held(at, bytes) == Some(reg))
+        })
+    }
+
+    /// Whether an operation that allows it is better done with its operands
+    /// exchanged.
+    fn should_swap(&self, left: &Operand<'tcx>, right: &Operand<'tcx>) -> bool {
+        self.is_held(right, Reg::A) && !self.is_held(left, Reg::A)
+            || self.is_held(left, Reg::C) && !self.is_held(right, Reg::C)
+            // Constants go to C first.
+            || left.place().is_none() && right.place().is_some()
     }
 
     /// Stores a value, or as much of it as fits in `dest`.
@@ -384,20 +843,28 @@ impl<'tcx> Lowering<'_, 'tcx> {
             Value::Place(from) => self.out.copy_place(from, dest, bytes),
             Value::Number(bits, size) => {
                 for at in (0..bytes.min(*size)).step_by(8) {
+                    if let Some(offset) = dest.frame_offset() {
+                        self.out.prepare_store(offset + 2 * at as i64);
+                    }
                     self.out.const_c((bits >> (8 * at)) as u64);
                     let part = dest.part(at, dest.layout);
-                    self.out.store_place(Reg::C, &part, (bytes - at).min(8));
+                    self.out.put(Reg::C, &part, (bytes - at).min(8));
                 }
             }
             Value::Pointer(symbol, offset, len) => {
-                self.symbol_c(symbol, *offset);
-                self.out.store_place(Reg::C, dest, 4);
+                if let Some(offset) = dest.frame_offset() {
+                    let first = if len.is_some() { 8 } else { 0 };
+                    self.out.prepare_store(offset + first);
+                }
+                // The length first, because it leaves most of C 0.
                 if let Some(len) = len
                     && bytes == 8
                 {
                     self.out.const_c(*len);
-                    self.out.store_place(Reg::C, &dest.part(4, dest.layout), 4);
+                    self.out.put(Reg::C, &dest.part(4, dest.layout), 4);
                 }
+                self.out.symbol_c(symbol, *offset);
+                self.out.put(Reg::C, dest, 4);
             }
         }
     }
@@ -451,6 +918,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
 
     fn assign(&mut self, dest: Place<'tcx>, value: &Rvalue<'tcx>) -> Result<()> {
         let dest = self.place(dest)?;
+        self.out.clean = dest.frame_offset().is_some_and(|at| at >= VIRTUAL);
         let bytes = dest.layout.size.bytes();
         let result = match value {
             Rvalue::Use(operand, _) => return self.copy(&dest, operand),
@@ -459,13 +927,13 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 let ty = self.operand_ty(left);
                 if ty.is_any_ptr() {
                     let result = self.pointer_binary(*op, ty, left, right)?;
-                    self.out.store_place(result, &dest, bytes);
+                    self.out.put(result, &dest, bytes);
                     return Ok(());
                 }
                 if is_comparison(*op) && self.layout(ty)?.size.bytes() == 16 {
                     let signed = matches!(ty.kind(), ty::Int(_));
                     let result = self.compare_128(*op, signed, left, right)?;
-                    self.out.store_place(result, &dest, bytes);
+                    self.out.put(result, &dest, bytes);
                     return Ok(());
                 }
                 let int = self.int(ty)?;
@@ -479,14 +947,13 @@ impl<'tcx> Lowering<'_, 'tcx> {
                     if op == '*' {
                         self.checked_multiply(int, left, right)?;
                     } else {
-                        self.load(Reg::A, left)?;
-                        self.load(Reg::C, right)?;
+                        self.load_both(left, right)?;
                         self.checked(op, int);
                     }
                     let flag = dest.layout.fields.offset(1).bytes();
                     self.out.store_place(Reg::A, &dest, int.bytes);
                     let flag = dest.part(flag, dest.layout);
-                    self.out.store_place(Reg::C, &flag, 1);
+                    self.out.put(Reg::C, &flag, 1);
                     return Ok(());
                 }
                 self.binary(*op, int, left, right)?
@@ -510,20 +977,21 @@ impl<'tcx> Lowering<'_, 'tcx> {
             }
             Rvalue::UnaryOp(op, operand) => {
                 let ty = self.operand_ty(operand);
-                self.int(ty)?;
+                let bytes = self.int(ty)?.bytes;
                 self.load(Reg::A, operand)?;
                 match op {
                     UnOp::Not if ty.is_bool() => {
                         self.out.const_c(1);
                         self.out.op("C=C-A W");
+                        self.out.assume_clean(Reg::C, 1);
                         Reg::C
                     }
                     UnOp::Not => {
-                        self.out.op("A=-A-1 W");
+                        self.out.compute("A=-A-1", bytes);
                         Reg::A
                     }
                     UnOp::Neg => {
-                        self.out.op("A=-A W");
+                        self.out.compute("A=-A", bytes);
                         Reg::A
                     }
                     UnOp::PtrMetadata => unreachable!("handled above"),
@@ -555,7 +1023,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 let function = Instance::resolve_for_fn_ptr(self.tcx, env, def_id, args)
                     .ok_or("an unresolved function")?;
                 let symbol = self.tcx.symbol_name(function).name;
-                self.symbol_c(symbol, 0);
+                self.out.symbol_c(symbol, 0);
                 Reg::C
             }
             Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::Unsize, _), operand, to) => {
@@ -573,8 +1041,8 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 let kind = ty::ClosureKind::FnOnce;
                 let function = Instance::resolve_closure(self.tcx, def_id, args, kind);
                 let symbol = self.tcx.symbol_name(function).name;
-                self.symbol_c(symbol, 0);
-                self.out.store_place(Reg::C, &dest, bytes);
+                self.out.symbol_c(symbol, 0);
+                self.out.put(Reg::C, &dest, bytes);
                 return Ok(());
             }
             // These only change the type, or drop a pointer's metadata.
@@ -603,7 +1071,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
                     let part = dest.part(4, dest.layout);
                     self.out.store_place(Reg::C, &part, 4);
                 }
-                self.out.store_place(Reg::A, &dest, 4);
+                self.out.put(Reg::A, &dest, 4);
                 return Ok(());
             }
             Rvalue::CopyForDeref(place) => {
@@ -619,7 +1087,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
             }
             _ => return Err("this kind of expression".into()),
         };
-        self.out.store_place(result, &dest, bytes);
+        self.out.put(result, &dest, bytes);
         Ok(())
     }
 
@@ -629,7 +1097,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
             // Flipping the sign bit and subtracting it extends it.
             self.out.const_c(from.sign_bit());
             self.out.narrow('+', from.bytes);
-            self.out.op("A=A-C W");
+            self.out.compute("A=A-C", bytes);
         }
     }
 
@@ -652,7 +1120,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
             self.out.op("C=C-1 W");
             self.out.label(&end);
         }
-        self.out.store_place(Reg::C, &dest.part(8, dest.layout), 8);
+        self.out.put(Reg::C, &dest.part(8, dest.layout), 8);
         Ok(())
     }
 
@@ -690,12 +1158,12 @@ impl<'tcx> Lowering<'_, 'tcx> {
             _ => return Err(format!("unsizing {from}")),
         };
         self.load(Reg::A, operand)?;
-        self.out.store_place(Reg::A, dest, 4);
+        self.out.put(Reg::A, dest, 4);
         match meta {
             Address::Number(len) => self.out.const_c(len),
-            Address::Symbol(symbol, offset) => self.symbol_c(&symbol, offset),
+            Address::Symbol(symbol, offset) => self.out.symbol_c(&symbol, offset),
         }
-        self.out.store_place(Reg::C, &dest.part(4, dest.layout), 4);
+        self.out.put(Reg::C, &dest.part(4, dest.layout), 4);
         Ok(())
     }
 
@@ -742,14 +1210,29 @@ impl<'tcx> Lowering<'_, 'tcx> {
         // The loop copies the array onto its own later part, 8 bytes at a time.
         let start = 8u64.next_multiple_of(stride).min(total);
         let value = self.value(value)?;
+        if let Value::Number(bits, size @ (1 | 2 | 4 | 8)) = value
+            && size == stride
+        {
+            let ones = u64::MAX / (u64::MAX >> (64 - 8 * size));
+            let pattern = truncate(bits, size).wrapping_mul(ones);
+            if total > 32 {
+                self.out.fill_place(dest, pattern, total);
+                return Ok(());
+            }
+            for at in (0..total).step_by(8) {
+                let bytes = (total - at).min(8);
+                let part = dest.part(at, dest.layout);
+                self.out.const_c(truncate(pattern.into(), bytes));
+                self.out.put(Reg::C, &part, bytes);
+            }
+            return Ok(());
+        }
         for at in (0..start).step_by(stride as usize) {
             self.store_value(&dest.part(at, elem), &value);
         }
         if start < total {
-            self.out.address(&dest.part(start, elem));
-            self.out.ops(&["A=A+A A", "R0=A"]);
-            self.out.address(dest);
-            self.out.ops(&["A=A+A A", "D0=A"]);
+            self.out.address_to_r0(&dest.part(start, elem));
+            self.out.point(dest);
             self.out.const_c(total - start);
             self.out.op("B=C A");
             self.out.copy_forward();
@@ -786,6 +1269,14 @@ impl<'tcx> Lowering<'_, 'tcx> {
             self.out.const_c(value.map_or(0, |d| d.val as u64));
             return Ok(Reg::C);
         };
+        if let Some(condition) = self.option_test(place)? {
+            match condition.values {
+                (1, 0) => self.out.test_to_c(&condition.test),
+                (0, 1) => self.out.test_to_c(&opposite(&condition.test)),
+                values => unreachable!("the discriminants of an option are {values:?}"),
+            }
+            return Ok(Reg::C);
+        }
         self.out.load_place(Reg::A, &tag, int.bytes);
         let Variants::Multiple {
             tag_encoding:
@@ -815,7 +1306,57 @@ impl<'tcx> Lowering<'_, 'tcx> {
         self.out.const_c(first);
         self.out.op("C=C+A W");
         self.out.label(&end);
+        // Variant numbers are small.
+        self.out.assume_clean(Reg::C, bytes);
         Ok(Reg::C)
+    }
+
+    /// For enums like `Option` whose first two variants, 0 and 1, are told apart
+    /// by whether a tag has one particular value: a test for that.
+    fn option_test(&mut self, place: &Slot<'tcx>) -> Result<Option<Condition>> {
+        let Some((int, tag)) = self.tag(place)? else {
+            return Ok(None);
+        };
+        let Variants::Multiple {
+            tag_encoding:
+                TagEncoding::Niche {
+                    untagged_variant,
+                    niche_variants,
+                    niche_start,
+                },
+            ..
+        } = &place.layout.variants
+        else {
+            return Ok(None);
+        };
+        let first = niche_variants.start.as_u32();
+        let other = untagged_variant.as_u32();
+        if niche_variants.last.as_u32() != first || first + other != 1 {
+            return Ok(None);
+        }
+        let niche = truncate(*niche_start, int.bytes);
+        let field = if int.bytes == 1 {
+            self.out.load_place_raw(Reg::A, &tag, 1);
+            "B"
+        } else {
+            self.out.load_place(Reg::A, &tag, int.bytes);
+            "W"
+        };
+        let test = match niche {
+            0 => format!("?A=0 {field}"),
+            _ if int.bytes == 1 => {
+                self.out.const_byte(niche as u8);
+                "?A=C B".into()
+            }
+            _ => {
+                self.out.const_c(niche);
+                "?A=C W".into()
+            }
+        };
+        Ok(Some(Condition {
+            test,
+            values: (first.into(), other.into()),
+        }))
     }
 
     fn set_discriminant(&mut self, place: &Slot<'tcx>, variant: VariantIdx) -> Result<()> {
@@ -844,7 +1385,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
             }
         };
         self.out.const_c(truncate(value, int.bytes));
-        self.out.store_place(Reg::C, &tag, int.bytes);
+        self.out.put(Reg::C, &tag, int.bytes);
         Ok(())
     }
 
@@ -875,11 +1416,84 @@ impl<'tcx> Lowering<'_, 'tcx> {
         target: Ty<'tcx>,
     ) -> Result<()> {
         let size = self.layout(target)?.size.bytes();
-        self.load(Reg::C, count)?;
-        self.out.times(size, "W");
-        self.load(Reg::C, pointer)?;
-        self.out.op("A=A+C W");
+        self.raw = !self.out.clean;
+        if size.is_power_of_two() {
+            self.load(Reg::A, count)?;
+            self.out.shift_left_by(size.ilog2(), "W");
+        } else {
+            self.load(Reg::C, count)?;
+            self.out.times(size, "W");
+        }
+        let loaded = self.load(Reg::C, pointer);
+        self.raw = false;
+        loaded?;
+        self.out.compute("A=A+C", 4);
         Ok(())
+    }
+
+    /// Loads A and C so that comparing them as unsigned numbers compares the
+    /// operands. For single bytes, only the lowest ones are set.
+    fn load_for_comparison(
+        &mut self,
+        op: BinOp,
+        int: Int,
+        left: &Operand<'tcx>,
+        right: &Operand<'tcx>,
+    ) -> Result<()> {
+        if !int.signed || matches!(op, BinOp::Eq | BinOp::Ne) {
+            return self.load_both(left, right);
+        }
+        // Flipping the sign bits turns this into an unsigned comparison.
+        let sign = int.sign_bit();
+        if let Value::Number(right, _) = self.value(right)? {
+            self.load(Reg::A, left)?;
+            self.out.const_c(sign);
+            self.out.narrow('+', int.bytes);
+            self.out.const_c(truncate(right, int.bytes) ^ sign);
+            return Ok(());
+        }
+        self.load(Reg::A, left)?;
+        self.out.const_c(sign);
+        self.out.narrow('+', int.bytes);
+        self.out.op("R0=A");
+        self.load(Reg::A, right)?;
+        self.out.const_c(sign);
+        self.out.narrow('+', int.bytes);
+        self.out.ops(&["C=A W", "A=R0"]);
+        Ok(())
+    }
+
+    /// Prepares a comparison and returns a test for its result.
+    fn comparison(
+        &mut self,
+        op: BinOp,
+        int: Int,
+        left: &Operand<'tcx>,
+        right: &Operand<'tcx>,
+    ) -> Result<String> {
+        let (op, left, right) = if self.should_swap(left, right) {
+            let op = match op {
+                BinOp::Lt => BinOp::Gt,
+                BinOp::Le => BinOp::Ge,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::Ge => BinOp::Le,
+                other => other,
+            };
+            (op, right, left)
+        } else {
+            (op, left, right)
+        };
+        if let (BinOp::Eq | BinOp::Ne, Value::Number(0, _)) = (op, self.value(right)?) {
+            let sign = if op == BinOp::Eq { '=' } else { '#' };
+            if int.bytes == 1 {
+                let reg = self.load_low(left)?;
+                return Ok(format!("?{reg}{sign}0 B"));
+            }
+            self.load(Reg::A, left)?;
+            return Ok(format!("?A{sign}0 W"));
+        }
+        self.load_for_comparison(op, int, left, right)?;
+        Ok(test(op).into())
     }
 
     /// Computes into the returned register. Bits above the type's size may be
@@ -891,21 +1505,14 @@ impl<'tcx> Lowering<'_, 'tcx> {
         left: &Operand<'tcx>,
         right: &Operand<'tcx>,
     ) -> Result<Reg> {
-        if is_comparison(op) {
-            self.load(Reg::A, left)?;
-            if int.signed && !matches!(op, BinOp::Eq | BinOp::Ne) {
-                // Flipping the sign bits turns this into an unsigned comparison.
-                self.out.const_c(int.sign_bit());
-                self.out.narrow('+', int.bytes);
-                self.out.op("R0=A");
-                self.load(Reg::A, right)?;
-                self.out.const_c(int.sign_bit());
-                self.out.narrow('+', int.bytes);
-                self.out.ops(&["C=A W", "A=R0"]);
-            } else {
-                self.load(Reg::C, right)?;
-            }
+        if op == BinOp::Cmp {
+            self.load_for_comparison(op, int, left, right)?;
             self.compare(op);
+            return Ok(Reg::C);
+        }
+        if is_comparison(op) {
+            let test = self.comparison(op, int, left, right)?;
+            self.out.test_to_c(&test);
             return Ok(Reg::C);
         }
 
@@ -927,7 +1534,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 self.out.const_c(divisor as u64 - 1);
                 self.out.op("A=A&C W");
             } else {
-                (0..divisor.ilog2()).for_each(|_| self.out.op("ASRB"));
+                self.shift_right_by(divisor.ilog2());
             }
             return Ok(Reg::A);
         }
@@ -935,42 +1542,68 @@ impl<'tcx> Lowering<'_, 'tcx> {
             return self.divide(op == BinOp::Rem, int, left, right);
         }
 
-        self.load(Reg::A, left)?;
-        self.load(Reg::C, right)?;
+        let is_sub = matches!(op, BinOp::Sub | BinOp::SubUnchecked);
+        let (left, right) = if !is_sub && self.should_swap(left, right) {
+            (right, left)
+        } else {
+            (left, right)
+        };
+        if matches!(op, BinOp::Add | BinOp::AddUnchecked) || is_sub {
+            let one = truncate(1, int.bytes);
+            let minus_one = truncate(u128::MAX, int.bytes);
+            let step = match self.value(right)? {
+                Value::Number(n, _) if truncate(n, int.bytes) == one => Some(!is_sub),
+                Value::Number(n, _) if truncate(n, int.bytes) == minus_one => Some(is_sub),
+                _ => None,
+            };
+            if let Some(up) = step {
+                self.load(Reg::A, left)?;
+                self.out
+                    .compute(if up { "A=A+1" } else { "A=A-1" }, int.bytes);
+                return Ok(Reg::A);
+            }
+        }
+        if matches!(op, BinOp::Mul | BinOp::MulUnchecked) {
+            // Garbage would only make this slower.
+            self.load_both(left, right)?;
+        } else {
+            self.load_operands(left, right)?;
+        }
+        let widths = [Reg::A, Reg::C].map(|reg| self.out.is_clean(reg, int.bytes));
         match op {
-            BinOp::Add | BinOp::AddUnchecked => self.out.op("A=A+C W"),
-            BinOp::Sub | BinOp::SubUnchecked => self.out.op("A=A-C W"),
+            BinOp::Add | BinOp::AddUnchecked => self.out.compute("A=A+C", int.bytes),
+            BinOp::Sub | BinOp::SubUnchecked => self.out.compute("A=A-C", int.bytes),
             BinOp::Mul | BinOp::MulUnchecked => self.out.multiply(),
             BinOp::BitAnd => self.out.op("A=A&C W"),
             BinOp::BitOr => self.out.op("A=A!C W"),
             BinOp::BitXor => self.out.xor(),
             _ => return Err(format!("the {op:?} operator")),
         }
+        if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) && widths == [true, true] {
+            self.out.assume_clean(Reg::A, int.bytes);
+        }
         Ok(Reg::A)
+    }
+
+    /// Shifts A right by a constant.
+    fn shift_right_by(&mut self, count: u32) {
+        (0..count / 4).for_each(|_| self.out.op("ASR W"));
+        (0..count % 4).for_each(|_| self.out.op("ASRB"));
     }
 
     /// Sets C to the result of an unsigned comparison of A and C.
     fn compare(&mut self, op: BinOp) {
-        let test = match op {
-            BinOp::Eq => "?A=C W",
-            BinOp::Ne => "?A#C W",
-            BinOp::Lt => "?A<C W",
-            BinOp::Le => "?A<=C W",
-            BinOp::Gt => "?A>C W",
-            BinOp::Ge => "?A>=C W",
-            BinOp::Cmp => {
-                let (less, end) = (self.out.new_label(), self.out.new_label());
-                self.out.branch_if("?A<C W", &less);
-                self.out.test_to_c("?A>C W");
-                self.out.op(format_args!("GOTO {end}"));
-                self.out.label(&less);
-                self.out.ops(&["C=0 W", "C=C-1 W"]);
-                self.out.label(&end);
-                return;
-            }
-            _ => unreachable!("{op:?} is not a comparison"),
-        };
-        self.out.test_to_c(test);
+        if op != BinOp::Cmp {
+            self.out.test_to_c(test(op));
+            return;
+        }
+        let (less, end) = (self.out.new_label(), self.out.new_label());
+        self.out.branch_if("?A<C W", &less);
+        self.out.test_to_c("?A>C W");
+        self.out.op(format_args!("GOTO {end}"));
+        self.out.label(&less);
+        self.out.ops(&["C=0 W", "C=C-1 W"]);
+        self.out.label(&end);
     }
 
     /// Compares 128-bit integers.
@@ -1028,30 +1661,39 @@ impl<'tcx> Lowering<'_, 'tcx> {
         count: &Operand<'tcx>,
     ) -> Result<Reg> {
         self.int(self.operand_ty(count))?;
+        let arithmetic = int.signed && !left_shift;
+        if let Value::Number(count, _) = self.value(count)?
+            && !arithmetic
+        {
+            let count = count as u32 & (8 * int.bytes as u32 - 1);
+            if count / 4 + count % 4 <= 6 {
+                self.load(Reg::A, value)?;
+                let width = self.out.is_clean(Reg::A, int.bytes);
+                if left_shift {
+                    (0..count / 4).for_each(|_| self.out.op("ASL W"));
+                    (0..count % 4).for_each(|_| self.out.op("A=A+A W"));
+                } else {
+                    self.shift_right_by(count);
+                    if width {
+                        self.out.assume_clean(Reg::A, int.bytes);
+                    }
+                }
+                return Ok(Reg::A);
+            }
+        }
         self.load(Reg::A, count)?;
         self.out.const_c(8 * int.bytes - 1);
         self.out.ops(&["A=A&C W", "B=A W"]);
         self.load(Reg::A, value)?;
-        let arithmetic = int.signed && !left_shift;
         if arithmetic {
-            // Shift with the sign bit flipped, and undo that afterwards by
-            // subtracting the sign bit's shifted position, tracked in D.
+            // Shift with the sign bit flipped, and undo that afterwards.
             self.out.const_c(int.sign_bit());
             self.out.narrow('+', int.bytes);
-            self.out.op("D=C W");
-        }
-        let (again, end) = (self.out.new_label(), self.out.new_label());
-        self.out.label(&again);
-        self.out.op("B=B-1 B");
-        self.out.op(format_args!("GOC {end}"));
-        self.out.op(if left_shift { "A=A+A W" } else { "ASRB" });
-        if arithmetic {
-            self.out.op("DSRB");
-        }
-        self.out.op(format_args!("GOTO {again}"));
-        self.out.label(&end);
-        if arithmetic {
-            self.out.ops(&["C=D W", "A=A-C W"]);
+            self.out.shift_right_signed();
+        } else if left_shift {
+            self.out.shift_left();
+        } else {
+            self.out.shift_right();
         }
         Ok(Reg::A)
     }
@@ -1065,8 +1707,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
         right: &Operand<'tcx>,
     ) -> Result<Reg> {
         if !int.signed {
-            self.load(Reg::A, left)?;
-            self.load(Reg::C, right)?;
+            self.load_both(left, right)?;
             self.out.divide(int.bytes);
             return Ok(if remainder { Reg::C } else { Reg::A });
         }
@@ -1125,9 +1766,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
         if !int.signed {
             self.out.narrow(op, int.bytes);
             self.out.op("C=0 W");
-            self.out.op(format_args!("GONC {end}"));
-            self.out.op("LC(1) 1");
-            self.out.label(&end);
+            self.out.carry_to_c(&end);
             return;
         }
         // R0 is the result, R1 the left operand. Overflow happened if the left
@@ -1180,6 +1819,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
                     InstanceKind::LlvmIntrinsic(_) => return Err("LLVM intrinsics".into()),
                     InstanceKind::Intrinsic(def_id) => {
                         let dest = self.place(dest)?;
+                        self.out.clean = dest.frame_offset().is_some_and(|at| at >= VIRTUAL);
                         if self.intrinsic(instance, args, &dest, source)? {
                             return Ok(());
                         }
@@ -1206,7 +1846,9 @@ impl<'tcx> Lowering<'_, 'tcx> {
         };
 
         // The callee may change what the result's address depends on.
+        let result_local = dest.as_local();
         let mut dest = self.place(dest)?;
+        self.out.new_statement();
         if !dest.is_in_frame() {
             self.out.address(&dest);
             self.out.store(Reg::A, self.result_address, 4);
@@ -1219,7 +1861,9 @@ impl<'tcx> Lowering<'_, 'tcx> {
         // Fill the callee's first slots, which are right below our own frame.
         let mut offset = -self.slot_size(dest.layout.ty)?;
         let result = Slot::frame(offset, dest.layout);
+        self.wish(result_local, offset);
         let mut vtable = None;
+        let mut passed = vec![];
         for (i, arg) in args.iter().enumerate() {
             let mut ty = self.operand_ty(&arg.node);
             if method.is_some() && i == 0 {
@@ -1228,19 +1872,25 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 vtable = Some(object.part(4, object.layout));
                 ty = Ty::new_imm_ptr(self.tcx, self.tcx.types.unit);
             }
+            let value = self.value(&arg.node)?;
             if sig.abi() == ExternAbi::RustCall && i == args.len() - 1 {
-                offset = self.spread(&arg.node, offset)?;
+                self.spread(ty, &value, &mut offset, &mut passed)?;
                 continue;
             }
             offset -= self.slot_size(ty)?;
-            self.copy(&Slot::frame(offset, self.layout(ty)?), &arg.node)?;
+            if self.slot_size(self.operand_ty(&arg.node))? == self.slot_size(ty)? {
+                self.wish(arg.node.place().and_then(|p| p.as_local()), offset);
+            }
+            passed.push((Slot::frame(offset, self.layout(ty)?), value));
         }
         if callee.is_some_and(|callee| callee.def.requires_caller_location(self.tcx)) {
             offset -= RETURN_SLOT;
             let location = self.caller_location(source)?;
             let layout = self.layout(self.tcx.caller_location_ty())?;
-            self.store_value(&Slot::frame(offset, layout), &location);
+            passed.push((Slot::frame(offset, layout), location));
         }
+        self.pass(passed);
+        self.out.new_statement();
         if let (Some(entry), Some(vtable)) = (method, vtable) {
             self.out.load_entry(&vtable, entry as u64);
             self.out.home();
@@ -1248,12 +1898,14 @@ impl<'tcx> Lowering<'_, 'tcx> {
         } else if let Some(callee) = callee {
             self.out.home();
             self.out
-                .op(format_args!("GOSBVL {}", self.tcx.symbol_name(callee).name));
+                .op(format_args!(".call {}", self.tcx.symbol_name(callee).name));
         } else {
             self.load(Reg::C, func)?;
             self.out.home();
             self.out.call_c();
         }
+        self.out.new_statement();
+        self.out.clean = dest.frame_offset().is_some_and(|at| at >= VIRTUAL);
         let bytes = dest.layout.size.bytes();
         self.out.copy_place(&result, &dest, bytes);
         Ok(())
@@ -1265,17 +1917,54 @@ impl<'tcx> Lowering<'_, 'tcx> {
         Ok(())
     }
 
-    /// Passes the fields of a tuple as separate arguments, in the slots below
-    /// `offset`. Returns the lowest slot's offset.
-    fn spread(&mut self, tuple: &Operand<'tcx>, mut offset: i64) -> Result<i64> {
-        let ty = self.operand_ty(tuple);
+    /// Notes that it would be good to have a local at this frame offset.
+    fn wish(&mut self, local: Option<Local>, offset: i64) {
+        self.wishes.extend(local.map(|local| (local, offset)));
+    }
+
+    /// Stores arguments in their slots.
+    fn pass(&mut self, args: Vec<(Slot<'tcx>, Value<'tcx>)>) {
+        // First what is in a register, and may be nowhere else. Then what is in
+        // the frame, all at once.
+        let mut copies = vec![];
+        let mut others = vec![];
+        for (to, value) in args {
+            let bytes = to.layout.size.bytes();
+            match &value {
+                _ if bytes == 0 => {}
+                Value::Place(from) if from.is_in_frame() && bytes <= 64 => {
+                    let (from, to) = (from.offset, to.offset);
+                    copies.extend((0..bytes).step_by(8).map(|at| {
+                        let offset = 2 * at as i64;
+                        (from + offset, to + offset, (bytes - at).min(8))
+                    }));
+                }
+                _ => others.push((to, value)),
+            }
+        }
+        self.out.new_statement();
+        self.out.copy_slots(copies);
+        for (to, value) in others {
+            self.out.new_statement();
+            self.store_value(&to, &value);
+        }
+    }
+
+    /// Finds the slots for the fields of a tuple as separate arguments, below
+    /// `offset`.
+    fn spread(
+        &mut self,
+        ty: Ty<'tcx>,
+        value: &Value<'tcx>,
+        offset: &mut i64,
+        passed: &mut Vec<(Slot<'tcx>, Value<'tcx>)>,
+    ) -> Result<()> {
         let layout = self.layout(ty)?;
-        let value = self.value(tuple)?;
         for (i, field) in ty.tuple_fields().iter().enumerate() {
-            offset -= self.slot_size(field)?;
+            *offset -= self.slot_size(field)?;
             let from = layout.fields.offset(i).bytes();
             let field = self.layout(field)?;
-            let part = match &value {
+            let part = match value {
                 Value::Place(slot) => Value::Place(slot.part(from, field)),
                 Value::Number(bits, size) if from < *size => {
                     Value::Number(bits >> (8 * from), size - from)
@@ -1284,9 +1973,9 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 // Only fields without a size are left.
                 Value::Number(..) | Value::Pointer(..) => Value::Number(0, 0),
             };
-            self.store_value(&Slot::frame(offset, field), &part);
+            passed.push((Slot::frame(*offset, field), part));
         }
-        Ok(offset)
+        Ok(())
     }
 
     fn drop_slot(&mut self, place: &Slot<'tcx>) -> Result<()> {
@@ -1310,7 +1999,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
             }
             self.out.home();
             let symbol = self.tcx.symbol_name(glue).name;
-            self.out.op(format_args!("GOSBVL {symbol}"));
+            self.out.op(format_args!(".call {symbol}"));
             return Ok(());
         }
         // Like methods, the glue in a vtable takes a thin pointer. Keep the
@@ -1327,39 +2016,22 @@ impl<'tcx> Lowering<'_, 'tcx> {
         Ok(())
     }
 
-    fn goto(&mut self, target: BasicBlock, next: Option<BasicBlock>) {
-        if Some(target) != next {
-            self.out.op(format_args!("GOLONG {}", label(target)));
-        }
-    }
-
-    /// Ends a block; `next` is the block that will follow it in memory.
-    fn terminator(&mut self, end: &Terminator<'tcx>, next: Option<BasicBlock>) -> Result<()> {
+    /// Ends a block.
+    fn terminator(&mut self, data: &BasicBlockData<'tcx>) -> Result<()> {
+        let end = &data.terminator;
         match &end.kind {
-            TerminatorKind::Goto { target, .. } => {
-                self.out.home();
-                self.goto(*target, next);
-            }
-            TerminatorKind::Return => {
-                self.out.leave(self.frame, self.calls);
-            }
-            TerminatorKind::Unreachable => self.out.op(format_args!("GOVLNG {PANIC}")),
-            TerminatorKind::SwitchInt { discr, targets } => {
-                self.int(self.operand_ty(discr))?;
-                self.load(Reg::A, discr)?;
-                self.out.home();
-                for (value, target) in targets.iter() {
-                    let skip = self.out.new_label();
-                    if value == 0 {
-                        self.out.branch_if("?A#0 W", &skip);
-                    } else {
-                        self.out.const_c(value as u64);
-                        self.out.branch_if("?A#C W", &skip);
-                    }
-                    self.out.op(format_args!("GOLONG {}", label(target)));
-                    self.out.label(&skip);
+            TerminatorKind::Goto { target, .. } => self.goto(*target),
+            TerminatorKind::Return => self.out.leave(self.frame, self.return_slot),
+            TerminatorKind::Unreachable => self.panic(),
+            TerminatorKind::SwitchInt { discr, .. } => {
+                let (arms, otherwise) = self.arms(data);
+                if !arms.is_empty() {
+                    self.switch(discr, &arms)?;
                 }
-                self.goto(targets.otherwise(), next);
+                match otherwise {
+                    Some(target) => self.goto(target),
+                    None => self.panic(),
+                }
             }
             TerminatorKind::Assert {
                 cond,
@@ -1371,14 +2043,10 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 if let AssertKind::ResumedAfterReturn(_) = **msg {
                     return Err("coroutines".into());
                 }
-                self.load(Reg::A, cond)?;
-                self.out.home();
-                let ok = self.out.new_label();
-                self.out
-                    .branch_if(if *expected { "?A#0 W" } else { "?A=0 W" }, &ok);
-                self.out.op(format_args!("GOVLNG {PANIC}"));
-                self.out.label(&ok);
-                self.goto(*target, next);
+                let reg = self.load_low(cond)?;
+                let fails = if *expected { '=' } else { '#' };
+                self.panic_if(&format!("?{reg}{fails}0 B"));
+                self.goto(*target);
             }
             TerminatorKind::Call {
                 func,
@@ -1388,21 +2056,68 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 ..
             } => {
                 self.call(func, args, *destination, end.source_info)?;
-                self.out.home();
                 if let Some(target) = target {
-                    self.goto(*target, next);
+                    self.goto(*target);
                 }
             }
             TerminatorKind::TailCall { .. } => return Err("tail calls".into()),
             TerminatorKind::Drop { place, target, .. } => {
                 let place = self.place(*place)?;
                 self.drop_slot(&place)?;
-                self.out.home();
-                self.goto(*target, next);
+                self.goto(*target);
             }
             TerminatorKind::InlineAsm { .. } => return Err("inline assembly".into()),
             other => return Err(format!("the {} terminator", other.name())),
         }
         Ok(())
+    }
+
+    /// Jumps to the target of the operand's value, if it is among `arms`.
+    fn switch(&mut self, value: &Operand<'tcx>, arms: &[(u128, BasicBlock)]) -> Result<()> {
+        let bytes = self.int(self.operand_ty(value))?.bytes;
+        let only_zero = arms.iter().all(|arm| arm.0 == 0);
+        let (reg, field) = match bytes {
+            1 => (self.load_low(value)?, "B"),
+            _ => {
+                self.load(Reg::A, value)?;
+                (Reg::A, "W")
+            }
+        };
+        if reg == Reg::C && !only_zero {
+            self.out.op("A=C W");
+        }
+        let reg = if only_zero { reg } else { Reg::A };
+        for (value, target) in arms {
+            // Before the constant, which moving D1 could destroy.
+            if let Some(start) = &self.starts[*target] {
+                let cursor = start.cursor;
+                self.out.seek(cursor, None);
+            }
+            let test = if *value == 0 {
+                format!("?{reg}=0 {field}")
+            } else {
+                if bytes == 1 {
+                    self.out.const_byte(*value as u8);
+                } else {
+                    self.out.const_c(*value as u64);
+                }
+                format!("?A=C {field}")
+            };
+            self.jump(*target, Some(&test));
+        }
+        Ok(())
+    }
+
+    /// Loads an operand of one byte into either register. The rest may be
+    /// garbage.
+    fn load_low(&mut self, operand: &Operand<'tcx>) -> Result<Reg> {
+        if let Value::Place(slot) = self.value(operand)? {
+            let held = slot.frame_offset().and_then(|at| self.out.held(at, 1));
+            let reg = held.unwrap_or(Reg::A);
+            self.out.load_place_raw(reg, &slot, 1);
+            return Ok(reg);
+        }
+        self.load(Reg::C, operand)?;
+        Ok(Reg::C)
     }
 }

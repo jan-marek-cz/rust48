@@ -26,13 +26,19 @@ const PANIC: &str = "__ferrosat_panic";
 /// Stops the simulator with an illegal instruction (0E8x).
 const RUNTIME: &str = ".global __ferrosat_panic\n GOVLNG #FFFF0";
 
-/// A directory with `core` and the other libraries, compiled by this backend.
-static LIBS: LazyLock<PathBuf> = LazyLock::new(|| {
-    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+/// Directories with `core` and the other libraries, compiled by this backend.
+static LIBS: LazyLock<PathBuf> = LazyLock::new(|| build_libs("debug", "0"));
+/// The same, optimised: rustc then gives the backend quite different code.
+static OPTIMISED: LazyLock<PathBuf> = LazyLock::new(|| build_libs("optimised", "2"));
+
+fn build_libs(name: &str, opt_level: &str) -> PathBuf {
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::create_dir_all(&out).unwrap();
     let sysroot = run(Command::new("rustc").args(["--print", "sysroot"]));
     let core = Path::new(sysroot.trim()).join("lib/rustlib/src/rust/library/core/src/lib.rs");
     run(rustc(&out)
         .args(["--crate-name=core", "--cap-lints=allow"])
+        .arg(format!("-Copt-level={opt_level}"))
         .arg(core));
     run(rustc(&out)
         .arg("--emit=metadata")
@@ -40,7 +46,7 @@ static LIBS: LazyLock<PathBuf> = LazyLock::new(|| {
     run(rustc(&out).arg(fixture("upstream")));
     run(rustc(&out).arg(fixture("panic_handler")));
     out
-});
+}
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{name}.rs"))
@@ -81,9 +87,20 @@ fn run(cmd: &mut Command) -> String {
 
 /// Compiles a fixture and links its functions `entries`.
 fn compile(name: &str, entries: &[&str], overflow_checks: bool) -> Program {
-    let asm = LIBS.join(format!("{name}-{overflow_checks}.s"));
-    run(rustc(&LIBS)
-        .args(["--emit=asm", "-Zcrate-attr=no_std", "-Copt-level=1"])
+    compile_with(&LIBS, "1", name, entries, overflow_checks)
+}
+
+fn compile_with(
+    libs: &Path,
+    opt_level: &str,
+    name: &str,
+    entries: &[&str],
+    overflow_checks: bool,
+) -> Program {
+    let asm = libs.join(format!("{name}-{overflow_checks}.s"));
+    run(rustc(libs)
+        .args(["--emit=asm", "-Zcrate-attr=no_std"])
+        .arg(format!("-Copt-level={opt_level}"))
         .arg(format!("-Coverflow-checks={overflow_checks}"))
         .arg("-o")
         .arg(&asm)
@@ -92,7 +109,7 @@ fn compile(name: &str, entries: &[&str], overflow_checks: bool) -> Program {
     let mut entries = entries.to_vec();
     entries.push(PANIC);
     let libs = ["core", "upstream", "panic_handler"]
-        .map(|name| std::fs::read(LIBS.join(format!("lib{name}.rlib"))).unwrap());
+        .map(|name| std::fs::read(libs.join(format!("lib{name}.rlib"))).unwrap());
     let mut sources = vec![asm.as_str(), RUNTIME];
     for lib in &libs {
         sources.extend(saturn_asm::objects(lib).unwrap());
@@ -354,33 +371,49 @@ fn calls_cross_crates() {
 /// Compares functions with the host's version, for many inputs.
 fn check_functions(fixture: &str, functions: &[Function]) {
     ignore_expected_panics();
-    let program = compile(fixture, &names(functions), true);
-    println!("{fixture}: {} bytes", program.nibbles.len() / 2);
     let mut random = Random(3);
     let mut inputs = vec![(0, 0), (1, 0), (0, 1), (u32::MAX, 0), (0, u32::MAX), (5, 5)];
     inputs.extend((0..100).map(|_| (random.next() as u32, random.next() as u32)));
-    // Every function has its own thread and machine. Its statics see the same
-    // calls in the same order as the host's.
+    // Statics make results depend on earlier calls, so the host runs only once.
+    let expect = |(name, host): &Function| {
+        // Formatting takes millions of cycles.
+        let count = if *name == "formatting" { 26 } else { 106 };
+        let inputs = inputs[..count].iter();
+        let results = inputs.map(|&(a, b)| {
+            let result = match catch_unwind(|| host(a, b)) {
+                Ok(value) => Outcome::Returned(value.into()),
+                Err(_) => Outcome::Panicked,
+            };
+            (a, b, result)
+        });
+        (*name, results.collect::<Vec<_>>())
+    };
+    let expected: Vec<_> = functions.iter().map(expect).collect();
+    let entries = names(functions);
     std::thread::scope(|scope| {
-        for (name, host) in functions {
-            let (program, inputs) = (&program, &inputs);
+        for (kind, libs, opt_level) in [("debug", &LIBS, "1"), ("optimised", &OPTIMISED, "2")] {
+            let (entries, expected) = (&entries, &expected);
             scope.spawn(move || {
-                // Formatting takes millions of cycles.
-                let count = if *name == "formatting" {
-                    26
-                } else {
-                    inputs.len()
-                };
+                let program = compile_with(libs, opt_level, fixture, entries, true);
+                println!("{kind} {fixture}: {} bytes", program.nibbles.len() / 2);
+                check_program(&program, kind, expected);
+            });
+        }
+    });
+}
+
+/// Every function has its own thread and machine.
+fn check_program(program: &Program, kind: &str, expected: &[(&str, Vec<(u32, u32, Outcome)>)]) {
+    std::thread::scope(|scope| {
+        for (name, calls) in expected {
+            scope.spawn(move || {
                 let mut machine = Machine::new(program);
-                for &(a, b) in &inputs[..count] {
-                    let expected = match catch_unwind(|| host(a, b)) {
-                        Ok(value) => Outcome::Returned(value.into()),
-                        Err(_) => Outcome::Panicked,
-                    };
-                    let actual = machine.call(name, &[a.into(), b.into()], 4);
-                    assert_eq!(actual, expected, "{name}({a}, {b})");
+                for (a, b, expected) in calls {
+                    let actual = machine.call(name, &[(*a).into(), (*b).into()], 4);
+                    assert_eq!(actual, *expected, "{kind} {name}({a}, {b})");
                 }
-                println!("{name}: {} cycles", machine.cpu.cycles / count as u64);
+                let cycles = machine.cpu.cycles / calls.len() as u64;
+                println!("{kind} {name}: {cycles} cycles");
             });
         }
     });

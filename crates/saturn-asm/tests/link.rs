@@ -104,3 +104,36 @@ fn data_objects() {
     let units = ".global main\n GOSUBL x\n.local x\n RTN\n.unit\n.local x\n RTN";
     assert!(link(&[units], &["main"], 0).is_ok());
 }
+
+#[test]
+fn flexible_branches_take_the_shortest_form() {
+    // How `.branch`, `.jump` and `.call` are encoded over `n` nibbles of data.
+    let forms = |n: u32| {
+        ["branch end ?A=0 W", "jump end", "call end"].map(|item| {
+            let source = format!(".global main\n .{item}\n BSS {n}\nend:\n RTN");
+            let code = hex(&source).unwrap();
+            code[..code.len() - n as usize - 2].to_owned()
+        })
+    };
+    // The offsets count from the 4th, 2nd and 5th nibble, as for GOYES and co.
+    assert_eq!(
+        forms(0),
+        ["9782 0".replace(' ', ""), "".into(), "7000".into()]
+    );
+    assert_eq!(forms(125)[0], "978F7");
+    assert_eq!(forms(126)[0], "97C60".to_owned() + "6180");
+    assert_eq!(forms(2044)[1..], ["6FF7", "7CF7"]);
+    assert_eq!(forms(2050)[1..], ["8C6080", "8E2080"]);
+    assert_eq!(forms(0x9000)[1..], ["8D70090", "8F70090"]);
+    let back = ".global main\nend:\n BSS 200\n .branch end ?A<C A\n RTN";
+    assert!(hex(back).unwrap().ends_with("01"));
+}
+
+#[test]
+fn shared_symbols_may_repeat() {
+    let unit = ".shared helper\n RTN\n";
+    let main = format!(".global main\n .call helper\n RTN\n{unit}");
+    assert!(link(&[&main, unit], &["main"], 0).is_ok());
+    let clash = ".global helper\n RTN";
+    assert!(link(&[&main, clash], &["main"], 0).is_err());
+}

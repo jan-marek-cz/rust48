@@ -359,6 +359,31 @@ fn transfer_code(load: bool, reg: Reg, ptr: Ptr) -> u8 {
 }
 
 impl Inst {
+    /// The test that holds exactly when this one does not.
+    pub fn opposite(self) -> Option<Inst> {
+        use Cond::*;
+        Some(match self {
+            Inst::Test(cond, field) => {
+                let cond = match cond {
+                    Eq(a, b) => Ne(a, b),
+                    Ne(a, b) => Eq(a, b),
+                    Gt(a, b) => Le(a, b),
+                    Le(a, b) => Gt(a, b),
+                    Lt(a, b) => Ge(a, b),
+                    Ge(a, b) => Lt(a, b),
+                    IsZero(r) => NonZero(r),
+                    NonZero(r) => IsZero(r),
+                };
+                Inst::Test(cond, field)
+            }
+            Inst::TestP(n) => Inst::TestNotP(n),
+            Inst::TestNotP(n) => Inst::TestP(n),
+            Inst::TestStClear(n) => Inst::TestStSet(n),
+            Inst::TestStSet(n) => Inst::TestStClear(n),
+            _ => return None,
+        })
+    }
+
     /// Whether a 2-nibble GOYES/RTNYES offset follows.
     pub fn is_test(&self) -> bool {
         use Inst::*;

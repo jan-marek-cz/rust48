@@ -6,7 +6,7 @@ use rustc_middle::ty::{self, Instance};
 use rustc_span::Spanned;
 
 use crate::emit::Reg;
-use crate::function::{Lowering, PANIC, Result};
+use crate::function::{Lowering, Result};
 use crate::place::Slot;
 
 impl<'tcx> Lowering<'_, 'tcx> {
@@ -23,8 +23,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
             let input = self.typing_env().as_query_input(instance.args.type_at(0));
             let valid = self.tcx.check_validity_requirement((requirement, input));
             if !valid.map_err(|_| "an unknown layout")? {
-                self.out.home();
-                self.out.op(format_args!("GOVLNG {PANIC}"));
+                self.panic();
             }
             return Ok(true);
         }
@@ -32,8 +31,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
         let bytes = dest.layout.size.bytes();
         match name.as_str() {
             "abort" | "abort_immediate" => {
-                self.out.home();
-                self.out.op(format_args!("GOVLNG {PANIC}"));
+                self.panic();
             }
             "caller_location" => self.store_location(dest, source)?,
             "black_box" => self.copy(dest, arg(0))?,
@@ -71,7 +69,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 self.count(arg(2), 1)?;
                 self.set_pointers(arg(0), arg(1))?;
                 self.out.compare();
-                self.out.store_place(Reg::C, dest, bytes);
+                self.out.put(Reg::C, dest, bytes);
             }
             "raw_eq" => {
                 let size = self.layout(instance.args.type_at(0))?.size.bytes();
@@ -80,11 +78,11 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 self.set_pointers(arg(0), arg(1))?;
                 self.out.compare();
                 self.out.test_to_c("?C=0 W");
-                self.out.store_place(Reg::C, dest, bytes);
+                self.out.put(Reg::C, dest, bytes);
             }
             "arith_offset" => {
                 self.offset(arg(0), arg(1), instance.args.type_at(0))?;
-                self.out.store_place(Reg::A, dest, bytes);
+                self.out.put(Reg::A, dest, bytes);
             }
             "ptr_offset_from" | "ptr_offset_from_unsigned" => {
                 let size = self.layout(instance.args.type_at(0))?.size.bytes();
@@ -102,7 +100,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
                     self.out.op("C=A W");
                     self.out.times(inverse(odd).into(), "W");
                 }
-                self.out.store_place(Reg::A, dest, bytes);
+                self.out.put(Reg::A, dest, bytes);
             }
             "ctpop" | "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" => {
                 let size = self.layout(self.operand_ty(arg(0)))?.size.bytes();
@@ -121,12 +119,12 @@ impl<'tcx> Lowering<'_, 'tcx> {
                     }
                     self.out.count_ones();
                 }
-                self.out.store_place(Reg::C, dest, bytes);
+                self.out.put(Reg::C, dest, bytes);
             }
             "exact_div" => {
                 let int = self.int(dest.layout.ty)?;
                 let result = self.divide(false, int, arg(0), arg(1))?;
-                self.out.store_place(result, dest, bytes);
+                self.out.put(result, dest, bytes);
             }
             "size_of_val" | "align_of_val" => {
                 let ty = instance.args.type_at(0);
@@ -150,7 +148,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 } else {
                     return Err(format!("the size of {ty}"));
                 }
-                self.out.store_place(Reg::C, dest, bytes);
+                self.out.put(Reg::C, dest, bytes);
             }
             _ => return Ok(false),
         }

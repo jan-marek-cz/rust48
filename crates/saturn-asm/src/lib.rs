@@ -6,11 +6,17 @@
 //! * comment
 //! .global name              starts a function; it ends at the next directive
 //! .local name               the same, but only visible in this source
+//! .shared name              like .global, but if several sources define it, the
+//!                           first is used; they must all be the same
 //! .unsupported reason       instead of a body: must not be reachable
 //! label:                    local to the enclosing function
 //!  ?A=C W
 //!  GOYES label
 //!  LC(5) name+2             constants may be symbols, plus nibbles
+//!  .jump name               the shortest jump that reaches a label or symbol
+//!  .call name               the same for calls
+//!  .branch name ?A=0 W      a jump of any distance if the test holds
+//!  .loadpointer name+2      LC(5) with a byte address, plus bytes
 //! .unit                     starts a new source, as far as `.local` goes
 //! ```
 //!

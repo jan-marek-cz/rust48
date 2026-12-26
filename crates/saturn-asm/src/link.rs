@@ -21,10 +21,56 @@ enum Item<'a> {
     /// A branch or constant that refers to a label or symbol, plus an offset
     /// in nibbles.
     Ref(&'a str, &'a str, u32),
+    /// The shortest jump or call that reaches a label or symbol.
+    Flexible(Flexible, &'a str),
+    /// `LC(5)` with a byte address, plus an offset in bytes.
+    LoadPointer(&'a str, u32),
     Data(Vec<u8>),
     Zeros(u32),
     /// A 32-bit byte address, as Rust pointers are: symbol, and offset in bytes.
     Pointer(&'a str, u32),
+}
+
+#[derive(Clone, Copy)]
+enum Flexible {
+    Jump,
+    Call,
+    /// A jump if the test holds.
+    Branch(Inst),
+}
+
+impl Flexible {
+    /// The code for one of the possible forms, which get longer and reach
+    /// further. Fails if this one does not reach, or does not exist.
+    fn encode(self, form: usize, at: u32, to: u32) -> Result<Vec<u8>, String> {
+        let long = |mnemonics: &[&str], form: usize, at| {
+            let mnemonic = mnemonics.get(form).ok_or("no jump is long enough")?;
+            Ok(reference(mnemonic, at, to)?.encode())
+        };
+        let jump = ["GOTO", "GOLONG", "GOVLNG"];
+        match self {
+            Flexible::Jump if form == 0 && at == to => Ok(vec![]),
+            Flexible::Jump if form == 0 => Err("not the next instruction".into()),
+            Flexible::Jump => long(&jump, form - 1, at),
+            Flexible::Call => long(&["GOSUB", "GOSUBL", "GOSBVL"], form, at),
+            Flexible::Branch(test) if form == 0 => {
+                let mut code = test.encode();
+                let at = at + code.len() as u32;
+                let offset = offset(at, to, 2)?;
+                code.extend([offset as u8 & 0xF, (offset >> 4) as u8 & 0xF]);
+                Ok(code)
+            }
+            Flexible::Branch(test) => {
+                // Skip the jump if the test does not hold.
+                let test = test.opposite().ok_or("a test without an opposite")?;
+                let mut code = test.encode();
+                let jump = long(&jump, form - 1, at + code.len() as u32 + 2)?;
+                code.extend([jump.len() as u8 + 2, 0]);
+                code.extend(jump);
+                Ok(code)
+            }
+        }
+    }
 }
 
 /// A function or a data object.
@@ -33,6 +79,8 @@ struct Function<'a> {
     /// Which unit it is from. Local symbols are only visible there.
     source: usize,
     global: bool,
+    /// Global, but other sources may define it as well.
+    shared: bool,
     /// In nibbles.
     align: u32,
     items: Vec<(usize, Item<'a>)>,
@@ -57,7 +105,7 @@ impl<'a> Scope<'a> {
             } else {
                 scope.local.insert((function.source, function.name), index)
             };
-            if old.is_some() {
+            if old.is_some_and(|old| !(function.shared && functions[old].shared)) {
                 return Err(format!("duplicate symbol {}", function.name));
             }
         }
@@ -107,36 +155,24 @@ pub fn link(sources: &[&str], entries: &[&str], origin: u32) -> Result<Program, 
             ));
         }
         chosen.push(index);
+        let labels: HashSet<_> = function
+            .items
+            .iter()
+            .filter_map(|(_, item)| match item {
+                Item::Label(label) => Some(*label),
+                _ => None,
+            })
+            .collect();
         for target in function.items.iter().filter_map(|(_, item)| item.target()) {
-            if !function.has_label(target) {
+            if !labels.contains(target) {
                 let found = scope.find(function.source, target);
                 wanted.push((found, target.to_owned(), function.name));
             }
         }
     }
 
-    let mut addresses = HashMap::new();
-    let mut address = origin;
-    for &index in &chosen {
-        address = address.next_multiple_of(functions[index].align);
-        addresses.insert(index, address);
-        address += functions[index]
-            .items
-            .iter()
-            .map(|(_, i)| i.len())
-            .sum::<Result<u32, _>>()?;
-    }
-    if address > 1 << 20 {
-        return Err("program does not fit the address space".into());
-    }
-
-    let mut nibbles = Vec::new();
-    for index in &chosen {
-        let function = &functions[*index];
-        nibbles.resize((addresses[index] - origin) as usize, 0);
-        let find = |name: &str| addresses[&scope.find(function.source, name).expect("reachable")];
-        function.emit(origin, addresses[index], find, &mut nibbles)?;
-    }
+    let nibbles = place(&functions, &chosen, &scope, origin)?;
+    let (nibbles, addresses) = nibbles;
     let globals = chosen.iter().filter(|index| functions[**index].global);
     let symbols = globals
         .map(|i| (functions[*i].name.to_owned(), addresses[i]))
@@ -146,6 +182,48 @@ pub fn link(sources: &[&str], entries: &[&str], origin: u32) -> Result<Program, 
         nibbles,
         symbols,
     })
+}
+
+/// Assigns addresses and encodes everything. Returns the code and the address of
+/// every function.
+fn place(
+    functions: &[Function],
+    chosen: &[usize],
+    scope: &Scope,
+    origin: u32,
+) -> Result<(Vec<u8>, HashMap<usize, u32>), String> {
+    let mut sizes = Vec::new();
+    for &index in chosen {
+        let items = functions[index].items.iter();
+        sizes.push(items.map(|(_, i)| i.len()).collect::<Result<Vec<_>, _>>()?);
+    }
+    let mut forms: Vec<_> = sizes.iter().map(|sizes| vec![0; sizes.len()]).collect();
+    // Start with the shortest forms, and lengthen what does not reach. That
+    // moves other code apart, so repeat until everything reaches.
+    loop {
+        let mut addresses = HashMap::new();
+        let mut address = origin;
+        for (index, sizes) in chosen.iter().zip(&sizes) {
+            address = address.next_multiple_of(functions[*index].align);
+            addresses.insert(*index, address);
+            address += sizes.iter().sum::<u32>();
+        }
+        if address > 1 << 20 {
+            return Err("program does not fit the address space".into());
+        }
+        let mut done = true;
+        let mut nibbles = Vec::new();
+        for ((index, sizes), forms) in chosen.iter().zip(&mut sizes).zip(&mut forms) {
+            let function = &functions[*index];
+            nibbles.resize((addresses[index] - origin) as usize, 0);
+            let find =
+                |name: &str| addresses[&scope.find(function.source, name).expect("reachable")];
+            done &= function.emit(addresses[index], find, sizes, forms, &mut nibbles)?;
+        }
+        if done {
+            return Ok((nibbles, addresses));
+        }
+    }
 }
 
 fn parse<'a>(
@@ -173,11 +251,12 @@ fn parse<'a>(
             *unit += 1;
             continue;
         }
-        if matches!(word, ".global" | ".local") {
+        if matches!(word, ".global" | ".local" | ".shared") {
             functions.push(Function {
                 name: rest,
                 source: *unit,
-                global: word == ".global",
+                global: word != ".local",
+                shared: word == ".shared",
                 // Function pointers hold byte addresses.
                 align: 2,
                 items: vec![],
@@ -208,6 +287,20 @@ fn parse<'a>(
             Item::Data(digits.collect::<Option<_>>().ok_or_else(bad)?)
         } else if word == "BSS" {
             Item::Zeros(rest.parse().map_err(|_| bad())?)
+        } else if matches!(word, ".jump" | ".call") {
+            let kind = if word == ".jump" {
+                Flexible::Jump
+            } else {
+                Flexible::Call
+            };
+            Item::Flexible(kind, rest)
+        } else if word == ".branch" {
+            let (target, test) = rest.split_once(' ').ok_or_else(bad)?;
+            let test = parse_inst(test).ok().filter(Inst::is_test);
+            Item::Flexible(Flexible::Branch(test.ok_or_else(bad)?), target)
+        } else if word == ".loadpointer" {
+            let (symbol, offset) = split_offset(rest);
+            Item::LoadPointer(symbol, offset)
         } else if word == ".pointer" {
             let (symbol, offset) = split_offset(rest);
             Item::Pointer(symbol, offset)
@@ -269,7 +362,10 @@ impl<'a> Item<'a> {
     fn target(&self) -> Option<&'a str> {
         match self {
             Item::Yes(target) => *target,
-            Item::Ref(_, target, _) | Item::Pointer(target, _) => Some(target),
+            Item::Ref(_, target, _)
+            | Item::Pointer(target, _)
+            | Item::LoadPointer(target, _)
+            | Item::Flexible(_, target) => Some(target),
             Item::Label(_) | Item::Inst(_) | Item::Data(_) | Item::Zeros(_) => None,
         }
     }
@@ -281,6 +377,13 @@ impl<'a> Item<'a> {
             Item::Yes(_) => 2,
             Item::Data(data) => data.len() as u32,
             Item::Zeros(n) => *n,
+            // Grows if that does not reach.
+            Item::Flexible(kind, _) => match kind {
+                Flexible::Jump => 0,
+                Flexible::Call => 4,
+                Flexible::Branch(test) => test.encode().len() as u32 + 2,
+            },
+            Item::LoadPointer(..) => 7,
             Item::Pointer(..) => 8,
             Item::Ref(mnemonic, ..) => reference(mnemonic, 0, 0)?.encode().len() as u32,
         })
@@ -288,22 +391,19 @@ impl<'a> Item<'a> {
 }
 
 impl Function<'_> {
-    fn has_label(&self, name: &str) -> bool {
-        self.items
-            .iter()
-            .any(|(_, i)| matches!(i, Item::Label(l) if *l == name))
-    }
-
+    /// Encodes the function at address `start`. Returns false if some branches
+    /// needed a longer form, so that the result is not usable yet.
     fn emit(
         &self,
-        origin: u32,
         start: u32,
         find_symbol: impl Fn(&str) -> u32,
+        sizes: &mut [u32],
+        forms: &mut [usize],
         out: &mut Vec<u8>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let mut labels = HashMap::new();
         let mut address = start;
-        for (line, item) in &self.items {
+        for ((line, item), size) in self.items.iter().zip(&*sizes) {
             if let Item::Label(name) = item
                 && labels.insert(*name, address).is_some()
             {
@@ -312,7 +412,7 @@ impl Function<'_> {
                     self.name
                 ));
             }
-            address += item.len()?;
+            address += size;
         }
         let find = |name: &str| {
             labels
@@ -320,8 +420,11 @@ impl Function<'_> {
                 .copied()
                 .unwrap_or_else(|| find_symbol(name))
         };
-        for (line, item) in &self.items {
-            let at = origin + out.len() as u32;
+        let mut done = true;
+        let mut next = start;
+        for (i, (line, item)) in self.items.iter().enumerate() {
+            let at = next;
+            next += sizes[i];
             let context = |e| format!("{}: line {line}: {e}", self.name);
             match item {
                 Item::Label(_) => {}
@@ -341,18 +444,38 @@ impl Function<'_> {
                     let to = find(target) + offset;
                     out.extend(reference(mnemonic, at, to).map_err(context)?.encode());
                 }
+                Item::Flexible(kind, target) => {
+                    let to = find(target);
+                    let code = loop {
+                        match kind.encode(forms[i], at, to) {
+                            Ok(code) => break code,
+                            Err(e) if forms[i] > 3 => return Err(context(e)),
+                            Err(_) => forms[i] += 1,
+                        }
+                    };
+                    done &= sizes[i] == code.len() as u32;
+                    sizes[i] = code.len() as u32;
+                    out.extend(code);
+                }
+                Item::LoadPointer(target, offset) => {
+                    let to = byte_address(find(target), target).map_err(context)? + offset;
+                    out.extend(reference("LC(5)", at, to).map_err(context)?.encode());
+                }
                 Item::Data(data) => out.extend(data),
                 Item::Zeros(n) => out.resize(out.len() + *n as usize, 0),
                 Item::Pointer(target, offset) => {
-                    let to = find(target);
-                    if to % 2 != 0 {
-                        return Err(context(format!("{target} is not at a byte address")));
-                    }
-                    let to = to / 2 + offset;
+                    let to = byte_address(find(target), target).map_err(context)? + offset;
                     out.extend((0..8).map(|i| (to >> (4 * i)) as u8 & 0xF));
                 }
             }
         }
-        Ok(())
+        Ok(done)
     }
+}
+
+fn byte_address(address: u32, name: &str) -> Result<u32, String> {
+    if !address.is_multiple_of(2) {
+        return Err(format!("{name} is not at a byte address"));
+    }
+    Ok(address / 2)
 }
