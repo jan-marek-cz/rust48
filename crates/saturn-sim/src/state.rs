@@ -1,48 +1,9 @@
 //! Architectural state: nibble memory, register fields and the return stack.
 
+use saturn_asm::Field;
+
 /// Addresses are 20 bits wide and select one nibble.
 pub const ADDR_MASK: u32 = 0xF_FFFF;
-
-/// The part of a 16-nibble register that an instruction operates on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Field {
-    /// The nibble selected by the P register.
-    P,
-    /// Nibbles 0 up to and including P.
-    Wp,
-    /// Exponent sign, nibble 2.
-    Xs,
-    /// Exponent, nibbles 0-2.
-    X,
-    /// Sign, nibble 15.
-    S,
-    /// Mantissa, nibbles 3-14.
-    M,
-    /// Byte, nibbles 0-1.
-    B,
-    /// The whole word.
-    W,
-    /// Address, nibbles 0-4.
-    A,
-}
-
-impl Field {
-    /// Lowest nibble and nibble count.
-    pub fn span(self, p: u8) -> (u32, u32) {
-        let p = u32::from(p & 0xF);
-        match self {
-            Field::P => (p, 1),
-            Field::Wp => (0, p + 1),
-            Field::Xs => (2, 1),
-            Field::X => (0, 3),
-            Field::S => (15, 1),
-            Field::M => (3, 12),
-            Field::B => (0, 2),
-            Field::W => (0, 16),
-            Field::A => (0, 5),
-        }
-    }
-}
 
 fn low_mask(nibbles: u32) -> u64 {
     u64::MAX >> (64 - 4 * nibbles)
@@ -135,7 +96,7 @@ mod tests {
         let r = 0xFEDC_BA98_7654_3210;
         assert_eq!(get_field(r, Field::A, 0), 0x43210);
         assert_eq!(get_field(r, Field::M, 0), 0xEDCB_A987_6543);
-        assert_eq!(get_field(r, Field::Wp, 7), 0x7654_3210);
+        assert_eq!(get_field(r, Field::WP, 7), 0x7654_3210);
         assert_eq!(get_field(r, Field::P, 9), 9);
         assert_eq!(get_field(r, Field::W, 0), r);
     }

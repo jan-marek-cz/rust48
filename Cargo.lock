@@ -9,6 +9,10 @@ version = "0.1.0"
 [[package]]
 name = "rustc_codegen_saturn"
 version = "0.1.0"
+dependencies = [
+ "saturn-asm",
+ "saturn-sim",
+]
 
 [[package]]
 name = "saturn-asm"
@@ -17,3 +21,6 @@ version = "0.1.0"
 [[package]]
 name = "saturn-sim"
 version = "0.1.0"
+dependencies = [
+ "saturn-asm",
+]

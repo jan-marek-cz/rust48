@@ -12,5 +12,9 @@ crate-type = ["dylib"]
 test = false
 doctest = false
 
+[dev-dependencies]
+saturn-asm = { path = "../saturn-asm" }
+saturn-sim = { path = "../saturn-sim" }
+
 [package.metadata.rust-analyzer]
 rustc_private = true
