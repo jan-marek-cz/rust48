@@ -68,6 +68,7 @@ way, there. Expected results:
 |---|---|---|
 | `prime` | `1000` | `1009`, the next prime |
 | `average` | `1`, `2.5`, `-3`, `10` | `2.625`, the average of all numbers |
+| `quadratic` | `2`, `-3`, `-35` | `5`, `-3.5`, the solutions of 2x² - 3x - 35 = 0 |
 | `reverse` | `"Saturn"` | `"nrutaS"` |
 
 With a wrong argument, that stays on the stack below the message. In the simulator,

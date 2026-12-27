@@ -20,7 +20,7 @@ Only if a program needs it:
 
 ## 2. Real numbers
 
-- [ ] Square root and other functions
+- [ ] Functions like sine and logarithm, if a program needs them
 
 ## 3. More types on the stack
 

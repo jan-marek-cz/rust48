@@ -9,6 +9,8 @@ unsafe extern "C" {
     safe fn __hp48_real_multiply(a: u64, b: u64) -> u64;
     /// `b` must not be 0.
     safe fn __hp48_real_divide(a: u64, b: u64) -> u64;
+    /// `a` must not be negative.
+    safe fn __hp48_real_sqrt(a: u64) -> u64;
 }
 
 const DIGITS: u32 = 12;
@@ -116,6 +118,23 @@ impl Real {
             return None;
         }
         valid(__hp48_real_divide(self.0, other.0))
+    }
+
+    /// The square root. Panics for a negative number.
+    #[track_caller]
+    pub fn sqrt(self) -> Real {
+        match self.checked_sqrt() {
+            Some(result) => result,
+            None => panic!("square root of a negative number"),
+        }
+    }
+
+    /// The square root, or `None` for a negative number.
+    pub fn checked_sqrt(self) -> Option<Real> {
+        if self.is_negative() && !self.is_zero() {
+            return None;
+        }
+        Some(Real(__hp48_real_sqrt(self.0)))
     }
 
     /// A number that is larger if the real number is.

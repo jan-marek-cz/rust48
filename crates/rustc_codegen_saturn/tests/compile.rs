@@ -818,6 +818,7 @@ fn interactive(libs: &Path, opt_level: &str) {
 }
 
 /// Real numbers for the calculator, which are the same here.
+#[allow(dead_code)]
 #[path = "../../hp48-rt/src/real.rs"]
 mod real;
 
@@ -948,7 +949,7 @@ fn arguments(root: &Path, libs: &Path, opt_level: &str) {
     let results = [(35_841, -5), (-664_159, -5), (1_887_155, -6)].map(|(m, e)| number(m, e));
     let mut expected = results.to_vec();
     expected.push(number(-897_597_142_857, -12));
-    expected.push(text("Less false 3.5 None None 0"));
+    expected.push(text("Less false 3.5 None None 0 1.87082869339 None"));
     assert_eq!(left, expected);
     let left = run(source, "real", &[], &[number(5, 0), number(1, 0)]).stack;
     assert_eq!(left[..2], [number(5, 0), number(1, 0)]);
@@ -970,6 +971,19 @@ fn arguments(root: &Path, libs: &Path, opt_level: &str) {
     let numbers = [(1, 0), (25, -1), (-3, 0), (1, 1)].map(|(m, e)| number(m, e));
     let left = run(&example("average"), "average", &[], &numbers).stack;
     assert_eq!(left, [number(2_625, -3)]);
+    // Half of 2.82842712475, rounded. The square root of 2 itself ends in 7.
+    let half = 141_421_356_238;
+    for (numbers, expected) in [
+        ([2, -3, -35], [(5, 0), (-35, -1)]),
+        ([1, 0, -2], [(half, -11), (-half, -11)]),
+    ] {
+        let numbers = numbers.map(|n| number(n, 0));
+        let left = run(&example("quadratic"), "quadratic", &[], &numbers).stack;
+        assert_eq!(left, expected.map(|(m, e)| number(m, e)));
+    }
+    let numbers = [1, 0, 1].map(|n| number(n, 0));
+    let left = run(&example("quadratic"), "quadratic", &[], &numbers).stack;
+    assert_eq!(left.len(), 4);
     let template = root.join("template/src/main.rs");
     let left = run(&template, "template", &[], &[number(-12, 0)]).stack;
     assert_eq!(left, [number(144, 0)]);

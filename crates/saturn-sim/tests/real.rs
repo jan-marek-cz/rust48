@@ -78,6 +78,16 @@ fn divide(a: Number, b: Number) -> u64 {
     round(Number(a.0 * 10_i128.pow(20) / b.0, a.1 - b.1 - 20))
 }
 
+/// Ignores `b`.
+fn sqrt(a: Number, _b: Number) -> u64 {
+    // At least 13 digits, and an even exponent.
+    let more = if a.1 % 2 == 0 { 14 } else { 15 };
+    round(Number(
+        (a.0 * 10_i128.pow(more)).isqrt(),
+        (a.1 - more as i32) / 2,
+    ))
+}
+
 struct Random(u64);
 
 impl Random {
@@ -117,8 +127,12 @@ impl Random {
 #[test]
 fn arithmetic_is_exact_and_rounded() {
     type Function = fn(Number, Number) -> u64;
-    let functions: [(&str, Function); 3] =
-        [("add", add), ("multiply", multiply), ("divide", divide)];
+    let functions: [(&str, Function); 4] = [
+        ("add", add),
+        ("multiply", multiply),
+        ("divide", divide),
+        ("sqrt", sqrt),
+    ];
     for (name, expected) in functions {
         let symbol = format!("__hp48_real_{name}");
         let program = saturn_asm::link(&[CODE], &[&symbol], 0x1000).unwrap();
@@ -129,13 +143,16 @@ fn arithmetic_is_exact_and_rounded() {
         let count = 100_000;
         let mut kinds = [0; 3];
         for _ in 0..count {
-            let (a, mut b) = (random.number(), random.number());
+            let (mut a, mut b) = (random.number(), random.number());
             // Often about as large, for sums at the limits and differences near 0.
             if a.0 != 0 && b.0 != 0 && random.next(3) == 0 {
                 b.1 = (a.1 + random.next(3) as i32 - 1).clamp(-510, 488);
             }
             if name == "divide" && b.0 == 0 {
                 continue;
+            }
+            if name == "sqrt" {
+                a.0 = a.0.abs();
             }
             cpu.regs = [0xDEAD_BEEF_DEAD_BEEF; 4];
             cpu.scratch = [0xDEAD_BEEF_DEAD_BEEF; 5];
@@ -168,7 +185,10 @@ fn arithmetic_is_exact_and_rounded() {
                 assert_eq!(cpu.mem.read(outside, 8), 0x1234_5678);
             }
         }
-        assert!(kinds.iter().all(|kind| *kind > 200), "{kinds:?}");
+        // No root is too large.
+        let possible = |kind: usize| name != "sqrt" || kind != 1;
+        let mut tested = (0..3).filter(|kind| possible(*kind));
+        assert!(tested.all(|kind| kinds[kind] > 200), "{kinds:?}");
         println!("{name}: {} cycles, at most {most}; {kinds:?}", sum / count);
     }
 }

@@ -87,7 +87,7 @@ Keep the first two lines and `#[unsafe(no_mangle)]`. There is no `std`, so no `S
 | --- | --- |
 | `print!`, `println!` | text, which is a string on level 1 at the end |
 | `stack` | arguments and results: `pop`, `push`, `push_text`, `depth` |
-| `Real` | the calculator's numbers, with 12 digits: `+`, `-`, `*`, `/`, comparisons, `to_int`, `mantissa` and `exponent` |
+| `Real` | the calculator's numbers, with 12 digits: `+`, `-`, `*`, `/`, `sqrt`, comparisons, `to_int`, `mantissa` and `exponent` |
 | `keys` | the keyboard: `wait`, `next`, `is_down`, `Repeat` |
 | `screen` | pixels, rectangles, pictures and text on the display |
 | `time` | the clock: `ticks`, `pause` |

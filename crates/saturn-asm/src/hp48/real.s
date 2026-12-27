@@ -218,6 +218,82 @@ restore:
  A=C W
  .jump __hp48_real_finish
 *
+* fn __hp48_real_sqrt(a: u64) -> u64
+* a must not be negative.
+*
+* If q is the root so far and n the number, A holds 5 * (n - q * q), and moves up by a
+* digit whenever q in C gets a new one. Then adding 1 to the digit at place P of q takes
+* away q with a 5 behind that digit, always at the same place.
+.global __hp48_real_sqrt
+ D1=D1- 16
+ A=DAT1 W
+ D1=D1+ 16
+ ?A#0 M
+ GOYES nonzero
+ A=0 W
+ D1=D1+ 8
+ DAT1=A W
+ D1=D1- 8
+ RTN
+nonzero:
+ SETDEC
+ R0=A
+* Half the exponent, which is 5 times as much without the last digit.
+ B=0 A
+ B=A X
+ C=0 A
+ LC(3) #500
+ B=B+C X
+ C=B A
+ C=C+C A
+ C=C+C A
+ C=C+B A
+ CSR A
+ D=C A
+ C=0 A
+ LC(3) #250
+ D=D+C A
+* If the exponent is odd, 10 times the mantissa has an even one.
+ SB=0
+ C=A W
+ CSRB
+ A=0 X
+ ?SB=0
+ GOYES even
+ GOTO scaled
+even:
+ ASR W
+scaled:
+ B=A W
+ A=A+A W
+ A=A+A W
+ A=A+B W
+ C=0 W
+ P= 13
+ LC(1) 5
+ P= 14
+again:
+ A=A-C W
+ GOC restore
+ C=C+1 P
+ GOTO again
+restore:
+ ?P= 2
+ GOYES last
+ A=A+C W
+ ASL W
+ P=P-1
+ C=0 P
+ P=P-1
+ LC(1) 5
+ P=P+1
+ GOTO again
+last:
+ P= 1
+ C=0 P
+ A=C W
+ .jump __hp48_real_finish
+*
 * Rounds the digits in A, which are not 0. The exponent is in D, five digits, and the
 * sign in R0. Stores the result and returns.
 .global __hp48_real_finish

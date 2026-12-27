@@ -88,6 +88,7 @@ fn main() {
     print!(" {:?}", a.checked_div(Real::ZERO));
     let huge = Real::new(1, 300).unwrap();
     print!(" {:?} {}", huge.checked_mul(huge), Real::from(1) / huge / huge);
+    print!(" {} {:?}", b.sqrt(), (-b).checked_sqrt());
     if a == Real::from(5) {
         let _ = huge * huge;
     }
