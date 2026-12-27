@@ -9,7 +9,7 @@
 | 2. Simulator | assembled programs run | done |
 | 3. **Milestone 1** | `add`, then a loop, compiled and run in the simulator | done |
 | 4. Wider Rust | memory, structs, enums, slices, calls into `core` | mostly done |
-| 5. Hardware | a program runs on a real HP 48G+ | not started |
+| 5. Hardware | a program runs on a real HP 48G+ | works in an emulator with a real ROM, not tried on a calculator |
 
 ## Rules
 
@@ -319,9 +319,10 @@ Next:
 
 Not done:
 
-- Programs cannot read values from the calculator's stack.
-- Waiting for a key does not save power. While a key is down, the system's handler
-  takes up to 75% of the time, according to its documentation.
+- `Real` has no arithmetic, and other types than real numbers and strings cannot be
+  taken from the stack or left there.
+- While a key is down, the system's handler takes up to 75% of the time, according to
+  its documentation.
 - Drawing is still slow: about 2 ms for a character, 0.2 ms for a byte of a filled
   area and 4 ms for `show`, if the simulator's cycle counts are right.
 - A program is in memory twice while it runs, so about 60 KB is the most that fits
