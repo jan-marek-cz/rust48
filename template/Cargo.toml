@@ -1,0 +1,16 @@
+[package]
+name = "{{name}}"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hp48-rt = { path = "{{ferrosat}}/crates/hp48-rt" }
+
+# Small programs, but with checks for overflow. `--release` drops these.
+[profile.dev]
+opt-level = 2
+debug-assertions = false
+overflow-checks = true
+
+# Not part of any workspace around it.
+[workspace]

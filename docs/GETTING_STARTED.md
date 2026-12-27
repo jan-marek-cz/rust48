@@ -1,0 +1,143 @@
+# Getting started
+
+From nothing to a Rust program of your own on an HP 48.
+
+**No program has run on a real calculator yet, only in the simulator and in Emu48 for
+Android. A crash can erase the calculator's memory, so make a backup first.**
+
+## What you need
+
+- Linux on a PC (x86-64). Nothing else has been tried.
+- About 2 GB of free disk space, most of it for Rust.
+- `git`, a C compiler and [rustup](https://rustup.rs). For Ubuntu or Debian:
+
+```sh
+sudo apt install git build-essential curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+Open a new terminal after that, so that it finds `cargo`.
+
+## Install Ferrosat
+
+```sh
+git clone https://github.com/jan-marek-cz/ferrosat.git
+cd ferrosat
+rustup toolchain install
+```
+
+The last command installs the exact version of Rust that Ferrosat needs. Other Rust
+projects keep theirs.
+
+## Make a project
+
+Still in `ferrosat`, with a directory of your choice. Its last part is the name of the
+program:
+
+```sh
+./new-project.sh ../square
+cd ../square
+cargo run -- --push 12
+```
+
+The first run takes a little longer, because it also compiles Rust's `core` library. In
+the end you see the calculator's stack:
+
+```text
+1: 144
+```
+
+`cargo run` starts the program in the simulator. What comes after `--`:
+
+| Argument | Meaning |
+| --- | --- |
+| `--push 12` | puts a number on the stack first. Repeat it for more, level 1 last. |
+| `--push abc` | the same with a string |
+| `18 17 45` | presses these keys, one after the other, and shows the display. Keys are counted from the top left: 1 is A, 45 is ON, 49 is +. |
+
+## Write your program
+
+The program is in `src/main.rs`. The one from the template takes a number from the stack
+and leaves its square:
+
+```rust
+#![no_std]
+#![no_main]
+
+use hp48_rt::Real;
+use hp48_rt::stack::{self, Object};
+
+#[unsafe(no_mangle)]
+fn main() {
+    let Some(Object::Real(number)) = stack::pop() else {
+        panic!("no number on level 1");
+    };
+    let Some(number @ -30_000..=30_000) = number.to_int() else {
+        panic!("{number} is not possible");
+    };
+    let number = number as i32;
+    stack::push(Real::from(number * number));
+}
+```
+
+Keep the first two lines and `#[unsafe(no_mangle)]`. There is no `std`, so no `String`,
+`Vec` or files, but all of `core`: iterators, slices, `Option`, formatting.
+
+| In `hp48_rt` | For |
+| --- | --- |
+| `print!`, `println!` | text, which is a string on level 1 at the end |
+| `stack` | arguments and results: `pop`, `push`, `push_text`, `depth` |
+| `Real` | the calculator's numbers. They have no arithmetic yet, so convert with `to_int` or `mantissa` and `exponent`. |
+| `keys` | the keyboard: `wait`, `next`, `is_down`, `Repeat` |
+| `screen` | pixels, rectangles, pictures and text on the display |
+| `time` | the clock: `ticks`, `pause` |
+| `exit` | ends the program from anywhere |
+
+For the details, see the comments in `crates/hp48-rt/src`. The examples show most of it:
+
+| Example | Shows |
+| --- | --- |
+| `examples/hello` | text and a loop |
+| `examples/stack` | numbers and strings from the stack |
+| `examples/draw` | display and keys |
+| `examples/checks` | panics, `exit`, larger calculations |
+
+Some Rust does not work yet, above all `f32` and `f64`. The compiler says so if a program
+needs it. See [TODO.md](TODO.md).
+
+## Put it on the calculator
+
+Build it, and give the file an ending that emulators look for:
+
+```sh
+cargo build
+cp target/saturn-hp48-none/debug/square square.hp
+```
+
+- **Emu48**, with a ROM of your own: choose "Load Object...", and store what that put on
+  level 1 in a variable: `'SQUARE' STO`. Now `12 SQUARE` gives 144.
+- **A calculator**: transfer the file with Kermit in binary mode. It arrives as a
+  variable.
+
+## If something goes wrong
+
+- **`is not supported`** when building: the program uses something that the compiler
+  cannot do yet. The message says what.
+- **`panicked: overflow, bad index or similar`**: a check failed. It has no line number.
+- **`panicked in core`**: Rust's library got something that it cannot handle. Set
+  `opt-level = 1` in `Cargo.toml` to see the whole message.
+- **Strange results or a crash**: maybe the stack of the program is too small. It has
+  4096 bytes, and nothing notices when that is not enough. The output has 1024 bytes, and
+  the rest is lost. To change both, make a file `build.rs` next to `Cargo.toml`:
+
+  ```rust
+  fn main() {
+      println!("cargo::rustc-link-arg-bins=--stack=8192");
+      println!("cargo::rustc-link-arg-bins=--output=2000");
+  }
+  ```
+
+- **After an update of Ferrosat**: run `cargo build --workspace` there, and `cargo clean`
+  in your project. Cargo does not notice that the compiler changed.
+- **After moving Ferrosat, or on another computer**: the paths in `Cargo.toml` and
+  `.cargo/config.toml` of your project are those of the old place. Correct them.

@@ -965,6 +965,9 @@ fn arguments(root: &Path, libs: &Path, opt_level: &str) {
         let left = run(&example("prime"), "prime", &[], &[number(from, 0)]).stack;
         assert_eq!(left, [number(to, 0)]);
     }
+    let template = root.join("template/src/main.rs");
+    let left = run(&template, "template", &[], &[number(-12, 0)]).stack;
+    assert_eq!(left, [number(144, 0)]);
     let left = run(&example("reverse"), "reverse", &[], &[text("Saturn")]).stack;
     assert_eq!(left, [text("nrutaS")]);
     let left = run(

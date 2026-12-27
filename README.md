@@ -6,6 +6,9 @@ The goal is to compile a `no_std` subset of Rust to machine code that runs on a
 real HP 48G+. See [docs/DESIGN.md](docs/DESIGN.md) for how it works
 and [docs/TODO.md](docs/TODO.md) for what is open.
 
+**To write a program of your own, start with
+[docs/GETTING_STARTED.md](docs/GETTING_STARTED.md).**
+
 | Crate | Purpose |
 | --- | --- |
 | `crates/rustc_codegen_saturn` | rustc backend: MIR to Saturn assembly |
@@ -19,7 +22,7 @@ and [docs/TODO.md](docs/TODO.md) for what is open.
 cargo test --workspace
 ```
 
-## Running a program
+## Running the examples
 
 `examples/hello` prints a few lines. Build the backend, then the program:
 

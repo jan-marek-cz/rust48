@@ -1,0 +1,14 @@
+# The paths are those of this computer. `new-project.sh` in Ferrosat filled them in.
+[build]
+target = "{{ferrosat}}/crates/rustc_codegen_saturn/targets/saturn-hp48-none.json"
+rustflags = ["-Zcodegen-backend={{ferrosat}}/target/debug/librustc_codegen_saturn.so"]
+
+# `cargo run` starts the simulator.
+[target.saturn-hp48-none]
+runner = ["{{ferrosat}}/target/debug/saturn-sim"]
+
+[unstable]
+build-std = ["core"]
+# Makes `core` smaller, but number formatting slower.
+build-std-features = ["optimize_for_size"]
+json-target-spec = true
