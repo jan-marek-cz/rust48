@@ -17,7 +17,7 @@
 //! ```
 
 use crate::Real;
-use crate::keys::{self, Key};
+use crate::keys::{self, Key, Press, Shift};
 use crate::screen::{CHAR_HEIGHT, CHAR_WIDTH, HEIGHT, Screen, Text, WIDTH};
 use core::fmt::{self, Display, Write};
 
@@ -29,30 +29,48 @@ pub struct Field {
 
 enum Value {
     Number(Input),
+    Text(Input),
     Choice {
         names: &'static [&'static str],
         index: usize,
     },
 }
 
-/// A number while it is typed.
+/// A number or a text while it is typed.
 struct Input {
     negative: bool,
-    /// Digits, and up to one point.
+    /// Digits, and up to one point. In a text, anything in ASCII that is visible.
     text: [u8; Input::ROOM],
     length: usize,
 }
 
 impl Input {
-    const ROOM: usize = 10;
+    /// As much as fits on the display with the cursor.
+    const ROOM: usize = 15;
+    const DIGITS: usize = 10;
+
+    fn new() -> Input {
+        Input {
+            negative: false,
+            text: [0; Input::ROOM],
+            length: 0,
+        }
+    }
 
     fn text(&self) -> &[u8] {
         &self.text[..self.length]
     }
 
+    /// For numbers.
     fn add(&mut self, byte: u8) {
         let second_point = byte == b'.' && self.text().contains(&b'.');
-        if self.length < Input::ROOM && !second_point {
+        if self.length < Input::DIGITS && !second_point {
+            self.add_any(byte);
+        }
+    }
+
+    fn add_any(&mut self, byte: u8) {
+        if self.length < Input::ROOM && matches!(byte, b' '..=b'~') {
             self.text[self.length] = byte;
             self.length += 1;
         }
@@ -89,6 +107,124 @@ impl Input {
         }
         true
     }
+
+    /// The same for a text, except for letters.
+    fn press_text(&mut self, key: Key) -> bool {
+        let byte = match key {
+            Key::Backspace => {
+                self.length = self.length.saturating_sub(1);
+                return true;
+            }
+            Key::Del => {
+                self.length = 0;
+                return true;
+            }
+            Key::Point => b'.',
+            Key::Space => b' ',
+            Key::Add => b'+',
+            Key::Subtract => b'-',
+            Key::Multiply => b'*',
+            Key::Divide => b'/',
+            _ => match key.digit() {
+                Some(digit) => b'0' + digit,
+                None => return false,
+            },
+        };
+        self.add_any(byte);
+        true
+    }
+}
+
+/// Whether keys are letters, like in the calculator's own command line: ALPHA is for one
+/// letter, and ALPHA twice for all until it is pressed again. The left shift key makes the
+/// next one small. After ALPHA twice, left shift and ALPHA make all of them small, or
+/// capitals again. See the HP 48G Series User's Guide, page 2-4.
+#[derive(Clone, Copy, PartialEq)]
+struct Letters {
+    alpha: Alpha,
+    /// Whether all are small.
+    small: bool,
+    /// Whether the next one is different.
+    shift: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Alpha {
+    Off,
+    Once,
+    Locked,
+}
+
+impl Letters {
+    const OFF: Letters = Letters {
+        alpha: Alpha::Off,
+        small: false,
+        shift: false,
+    };
+
+    /// Returns the letter, if it is one.
+    fn press(&mut self, press: Press) -> Option<u8> {
+        match press.key {
+            Key::Alpha => {
+                *self = match (self.alpha, self.shift) {
+                    (Alpha::Off, _) => Letters {
+                        alpha: Alpha::Once,
+                        ..Letters::OFF
+                    },
+                    (Alpha::Once, _) => Letters {
+                        alpha: Alpha::Locked,
+                        ..Letters::OFF
+                    },
+                    (Alpha::Locked, true) => Letters {
+                        small: !self.small,
+                        shift: false,
+                        ..*self
+                    },
+                    (Alpha::Locked, false) => Letters::OFF,
+                };
+                return None;
+            }
+            Key::LeftShift => {
+                self.shift = self.alpha != Alpha::Off && !self.shift;
+                return None;
+            }
+            _ => {}
+        }
+        let small = self.small != (self.shift || press.shift == Shift::Left);
+        // ALPHA can also stay down.
+        let alpha = self.alpha != Alpha::Off || press.shift == Shift::Alpha;
+        self.shift = false;
+        if self.alpha == Alpha::Once {
+            self.alpha = Alpha::Off;
+        }
+        let letter = press.key.letter().filter(|_| alpha)?;
+        Some(if small {
+            letter.to_ascii_lowercase()
+        } else {
+            letter
+        })
+    }
+
+    /// Shows it at the bottom right.
+    fn draw(self, screen: &mut Screen) {
+        // Like the next letters.
+        let text = match (self.alpha, self.small, self.shift) {
+            (Alpha::Off, ..) => "",
+            (Alpha::Once, _, false) => "A",
+            (Alpha::Once, _, true) => "a",
+            (Alpha::Locked, false, false) => "ABC",
+            (Alpha::Locked, false, true) => "aBC",
+            (Alpha::Locked, true, false) => "abc",
+            (Alpha::Locked, true, true) => "Abc",
+        };
+        let width = 3 * CHAR_WIDTH + 1;
+        let (x, y) = (WIDTH - width, STATUS + 7);
+        screen.fill(x, y - 1, width, CHAR_HEIGHT + 1, false);
+        let _ = screen.at(x + 1, y).write_str(text);
+        if !text.is_empty() {
+            screen.invert(x, y - 1, width, CHAR_HEIGHT + 1);
+        }
+    }
 }
 
 impl Field {
@@ -96,11 +232,8 @@ impl Field {
     /// Backspace deletes the last character, and DEL all of them. `start` has digits, and
     /// maybe a minus and a point. Anything else in it is ignored.
     pub fn number(label: &'static str, start: &str) -> Field {
-        let mut input = Input {
-            negative: start.starts_with('-'),
-            text: [0; Input::ROOM],
-            length: 0,
-        };
+        let mut input = Input::new();
+        input.negative = start.starts_with('-');
         for byte in start.bytes() {
             if byte.is_ascii_digit() || byte == b'.' {
                 input.add(byte);
@@ -109,6 +242,21 @@ impl Field {
         Field {
             label,
             value: Value::Number(input),
+        }
+    }
+
+    /// A text with up to 15 characters. Letters need the ALPHA key, like in the calculator's
+    /// own command line: once for one letter, or twice for all until it is pressed again.
+    /// The left shift key makes the next letter small. `start` is in it at first. What is
+    /// not visible ASCII there is ignored.
+    pub fn text(label: &'static str, start: &str) -> Field {
+        let mut input = Input::new();
+        for byte in start.bytes() {
+            input.add_any(byte);
+        }
+        Field {
+            label,
+            value: Value::Text(input),
         }
     }
 
@@ -127,7 +275,17 @@ impl Field {
     pub fn value(&self) -> Real {
         match &self.value {
             Value::Number(input) => input.number(),
-            Value::Choice { .. } => panic!("not a number"),
+            _ => panic!("not a number"),
+        }
+    }
+
+    /// What is in a field for a text. Panics for another field.
+    #[track_caller]
+    pub fn as_str(&self) -> &str {
+        match &self.value {
+            // It only has ASCII.
+            Value::Text(input) => core::str::from_utf8(input.text()).unwrap_or(""),
+            _ => panic!("not a text"),
         }
     }
 
@@ -136,7 +294,7 @@ impl Field {
     pub fn index(&self) -> usize {
         match &self.value {
             Value::Choice { index, .. } => *index,
-            Value::Number(_) => panic!("not a choice"),
+            _ => panic!("not a choice"),
         }
     }
 
@@ -144,6 +302,7 @@ impl Field {
     fn press(&mut self, key: Key) -> bool {
         match &mut self.value {
             Value::Number(input) => input.press(key),
+            Value::Text(input) => input.press_text(key),
             Value::Choice { names, index } => {
                 let last = names.len() - 1;
                 *index = match key {
@@ -169,7 +328,7 @@ impl Field {
         screen.fill(X + 1, y - 1, width - 2, FIELD_HEIGHT - 3, false);
         let mut text = screen.at(X + 3, y);
         match &self.value {
-            Value::Number(input) => {
+            Value::Number(input) | Value::Text(input) => {
                 if input.negative {
                     let _ = text.write_char('-');
                 }
@@ -226,6 +385,7 @@ impl<const N: usize> Form<N> {
         // The first field on the display, or none if nothing is there yet.
         let mut first = None;
         let mut changed = true;
+        let mut letters = Letters::OFF;
         loop {
             let selected = self.selected;
             let top = first
@@ -245,7 +405,26 @@ impl<const N: usize> Form<N> {
             }
             changed = false;
 
-            let key = keys::wait().key;
+            let press = keys::wait();
+            let key = press.key;
+            if let Some(Field {
+                value: Value::Text(input),
+                ..
+            }) = self.fields.get_mut(selected)
+            {
+                let before = letters;
+                let letter = letters.press(press);
+                if letters != before {
+                    letters.draw(screen);
+                    screen.show();
+                }
+                if let Some(letter) = letter {
+                    input.add_any(letter);
+                    changed = true;
+                    draw_fields(screen, &self.fields, top, Some([selected; 2]), selected);
+                    continue;
+                }
+            }
             match key {
                 Key::Enter => return true,
                 Key::On => return false,

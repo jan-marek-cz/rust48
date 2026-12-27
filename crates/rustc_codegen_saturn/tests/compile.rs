@@ -975,12 +975,12 @@ fn interactive(libs: &Path, opt_level: &str) {
     let run = run_interactive(libs, opt_level, &source, name, &[], &[], &events, &mut look);
     assert_eq!(run.outcome, output("Goodbye!\n".into()));
 
-    // One key every half second.
+    // One key every 0.4 s.
     let mut type_keys = |source: &Path, name: &str, keys: &[u8]| {
         let events: Vec<_> = (2..)
             .zip(keys)
             .flat_map(|(i, key)| {
-                let time = ms(500) * i;
+                let time = ms(400) * i;
                 [(time, Press(*key)), (time + ms(50), Release(*key))]
             })
             .collect();
@@ -1004,15 +1004,45 @@ fn interactive(libs: &Path, opt_level: &str) {
     );
     assert_eq!(run.outcome, output(expected));
 
+    #[rustfmt::skip]
+    let keys = [
+        // The text is full. Without ALPHA, arrows are arrows: down, right, up. ENTER.
+        41, 17, 18, 11, 25,
+        // DEL, ALPHA twice, A to N, backspace, ENTER.
+        28, 30, 30, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 29, 25,
+        // DEL, small letters from O to X, a capital Y, z, ALPHA, a space, 2, one small A.
+        28, 30, 30, 35, 30, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 35, 26, 27, 30, 48, 42,
+        30, 35, 1, 25,
+    ];
+    let run = type_keys(&fixture("letters"), "letters", &keys);
+    let expected = "~ 1234567890123, 1\nABCDEFGHIJKLM, 1\nopqrstuvwxYz 2a, 1\n";
+    assert_eq!(run.outcome, output(expected.into()));
+    // ALPHA stays down for two letters.
+    #[rustfmt::skip]
+    let events = [
+        (1000, Press(28)), (1050, Release(28)), (1500, Press(30)), (2000, Press(2)),
+        (2050, Release(2)), (2500, Press(3)), (2550, Release(3)), (3000, Release(30)),
+        (3500, Press(4)), (3550, Release(4)), (4000, Press(25)), (4050, Release(25)),
+        (4500, Press(25)), (4550, Release(25)), (5000, Press(25)),
+    ]
+    .map(|(time, event)| (ms(time), event));
+    let name = "letters";
+    let mut look = |_: &_| ();
+    let source = fixture(name);
+    let run = run_interactive(libs, opt_level, &source, name, &[], &[], &events, &mut look);
+    assert_eq!(run.outcome, output("BC, 0\n".repeat(3)));
+
     // 7.85 % for 10 years, paid yearly: 1480.2276. Without years there is only a message,
     // and after "no" the form continues.
     let form = root.join("examples/form/src/main.rs");
     #[rustfmt::skip]
     let keys = [
-        17, 28, 31, 47, 32, 37, 17, 28, 25, 25, 41, 46, 17, 18, 25, 18, 25, 25, 25,
+        29, 30, 20, 17, 17, 28, 31, 47, 32, 37, 17, 28, 25, 25, 41, 46, 17, 18, 25, 18, 25,
+        25, 25,
     ];
     let run = type_keys(&form, "form", &keys);
-    assert_eq!(run.stack, [hp48::Object::Real(0x0148_0230_0000_0003)]);
+    let payment = hp48::Object::Real(0x0148_0230_0000_0003);
+    assert_eq!(run.stack, [hp48::Object::Text(b"CaT".into()), payment]);
     assert!(type_keys(&form, "form", &[45]).stack.is_empty());
 
     // Hits the wall, starts again, turns, pauses, and ends.

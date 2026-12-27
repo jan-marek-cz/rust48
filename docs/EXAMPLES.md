@@ -73,8 +73,20 @@ cargo run -- 18 17 45
 
 `examples/form` calculates the payments for a loan. Up and down select a field, digits,
 the point and +/- type a number, backspace and DEL delete, and left and right change the
-choice. ENTER asks whether to leave the payment on the stack, and ON ends the program.
-With the numbers it starts with, the payment is `188.71`.
+choice. ENTER asks whether to leave the name and the payment on the stack, and ON ends the
+program. With the numbers it starts with, the payment is `188.71`.
+
+Letters for the name need ALPHA, like in the calculator's own command line:
+
+| Keys | Letters |
+|---|---|
+| ALPHA | one capital |
+| ALPHA, left shift | one small letter |
+| ALPHA twice | capitals until ALPHA is pressed again |
+| then left shift, ALPHA | small letters, or capitals again |
+
+Until ALPHA is pressed again, the arrow keys are letters, too. The bottom right of the
+display shows what comes next.
 
 `examples/snake` is a game. The arrow keys steer, ENTER starts and pauses, and ON ends it
 and leaves the best score on the stack. It becomes faster with every piece of food.

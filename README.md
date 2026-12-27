@@ -75,7 +75,7 @@ With `1`, `2.5`, `-3` and `10` on the stack, it leaves `2.625`.
 Forms and dialogs are ready to use. [`examples/form`](examples/form/src/main.rs)
 calculates the payments for a loan:
 
-![A form with the amount, interest, years and a choice, and a dialog with a question](docs/images/form.png)
+![A form with a name, the amount, interest and years, and a dialog with a question](docs/images/form.png)
 
 The pictures of the planet and the form are from the simulator, which is part of this
 repository.

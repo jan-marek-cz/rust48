@@ -107,7 +107,7 @@ Keep the first two lines and `#[unsafe(no_mangle)]`. There is no `std`, so no `S
 | `Real` | the calculator's numbers, with 12 digits: `+`, `-`, `*`, `/`, `sqrt`, comparisons, `to_int`, `mantissa` and `exponent` |
 | `keys` | the keyboard: `wait`, `next`, `is_down`, `Repeat` |
 | `screen` | pixels, rectangles, pictures and text on the display |
-| `ui` | forms with numbers and choices, and dialogs: `Form`, `message`, `ask`, `choose` |
+| `ui` | forms with numbers, texts and choices, and dialogs: `Form`, `message`, `ask`, `choose` |
 | `time` | the clock: `ticks`, `pause` |
 | `exit` | ends the program from anywhere |
 

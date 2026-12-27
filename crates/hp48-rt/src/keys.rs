@@ -43,6 +43,20 @@ impl Key {
     }
 }
 
+impl Key {
+    /// The letter that the key has together with ALPHA, as a capital in ASCII. From the
+    /// HP 48G Series User's Guide, page 2-3.
+    pub fn letter(self) -> Option<u8> {
+        match self {
+            Key::Negate => Some(b'Y'),
+            Key::Eex => Some(b'Z'),
+            // From `A` to `Inverse`.
+            _ if (self as u8) <= 24 => Some(b'A' - 1 + self as u8),
+            _ => None,
+        }
+    }
+}
+
 /// By number, from 1 on.
 #[rustfmt::skip]
 const KEYS: [Key; 49] = {
