@@ -139,6 +139,23 @@ fn shared_symbols_may_repeat() {
 }
 
 #[test]
+fn jumps_on_carry_reach_any_distance() {
+    let jump = |test: &str, n: u32| {
+        let source = format!(".global main\n .branch end {test}\n BSS {n}\nend:\n RTN");
+        let code = hex(&source).unwrap();
+        code[..code.len() - n as usize - 2].to_owned()
+    };
+    // The offset counts from the second nibble.
+    assert_eq!(jump("GOC", 0), "420");
+    assert_eq!(jump("GONC", 0), "520");
+    assert_eq!(jump("GOC", 125), "4F7");
+    // Skip a GOTO in the opposite case.
+    assert_eq!(jump("GOC", 126), "5606180");
+    assert_eq!(jump("GONC", 126), "4606180");
+    assert!(hex(".global main\n .branch main GOTO\n RTN").is_err());
+}
+
+#[test]
 fn equal_functions_are_folded_if_allowed() {
     let link = |first: &str, second: &str| {
         let source = format!(

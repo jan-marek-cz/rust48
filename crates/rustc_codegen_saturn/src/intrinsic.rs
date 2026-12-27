@@ -6,7 +6,7 @@ use rustc_middle::ty::{self, Instance};
 use rustc_span::Spanned;
 
 use crate::emit::Reg;
-use crate::function::{Lowering, Result};
+use crate::function::{Lowering, Result, Value};
 use crate::place::Slot;
 
 impl<'tcx> Lowering<'_, 'tcx> {
@@ -195,6 +195,14 @@ impl<'tcx> Lowering<'_, 'tcx> {
     ) -> Result<()> {
         let target = self.operand_ty(src).builtin_deref(true);
         let layout = self.layout(target.expect("copies are between pointers"))?;
+        if let Value::Number(count, _) = self.value(count)?
+            && let bytes = (count as u64).saturating_mul(layout.size.bytes())
+            && bytes <= 8
+            && let (Ok(from), Ok(to)) = (self.target(src), self.target(dst))
+        {
+            self.out.copy_place(&from, &to, bytes);
+            return Ok(());
+        }
         self.count(count, layout.size.bytes())?;
         self.set_pointers(src, dst)?;
         if may_overlap {

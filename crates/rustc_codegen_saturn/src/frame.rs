@@ -16,7 +16,7 @@ use rustc_mir_dataflow::impls::{
     DefUse, MaybeLiveLocals, MaybeStorageLive, always_storage_live_locals, borrowed_locals,
 };
 
-use crate::emit::{Emitter, Reg};
+use crate::emit::{Emitter, HOME_COUNT, Reg};
 
 /// What the lowering has to know about a function's locals.
 pub struct Locals {
@@ -67,7 +67,7 @@ pub struct Moves(Vec<(Spot, Spot, i64)>);
 impl Moves {
     /// `depths` and `frame` are the layout that the moves were recorded for.
     pub fn new(
-        moves: &[(i64, i64)],
+        moves: &[(i64, i64, i64)],
         depths: &IndexVec<Local, Option<i64>>,
         sizes: &IndexVec<Local, i64>,
         frame: i64,
@@ -93,21 +93,54 @@ impl Moves {
             }
         };
         let mut counts = BTreeMap::new();
-        for &(from, to) in moves {
-            *counts.entry((from.min(to), from.max(to))).or_insert(0) += 1;
+        for &(from, to, weight) in moves {
+            *counts.entry((from.min(to), from.max(to))).or_insert(0) += weight;
         }
         let edges = counts.iter();
         Moves(edges.map(|(&(a, b), n)| (spot(a), spot(b), *n)).collect())
     }
 }
 
-/// Counts how often locals are mentioned.
-struct Uses<'a>(&'a mut IndexVec<Local, usize>);
+/// Counts how often locals are mentioned, times a weight.
+struct Uses<'a>(&'a mut IndexVec<Local, usize>, usize);
+
+/// How often each block runs, roughly: every loop around it counts as 8 times.
+pub fn weights(body: &Body<'_>, blocks: &DenseBitSet<BasicBlock>) -> IndexVec<BasicBlock, i64> {
+    let dominators = body.basic_blocks.dominators();
+    let predecessors = body.basic_blocks.predecessors();
+    let mut loops: BTreeMap<BasicBlock, DenseBitSet<BasicBlock>> = BTreeMap::new();
+    for block in blocks.iter() {
+        for head in body.basic_blocks[block].terminator.successors() {
+            if !blocks.contains(head) || !dominators.dominates(head, block) {
+                continue;
+            }
+            let empty = || DenseBitSet::new_empty(body.basic_blocks.len());
+            let inside = loops.entry(head).or_insert_with(empty);
+            inside.insert(head);
+            let mut todo = vec![block];
+            while let Some(block) = todo.pop() {
+                if blocks.contains(block) && inside.insert(block) {
+                    todo.extend(&predecessors[block]);
+                }
+            }
+        }
+    }
+    let depth = |block| {
+        loops
+            .values()
+            .filter(|inside| inside.contains(block))
+            .count()
+    };
+    let blocks = body.basic_blocks.indices();
+    blocks
+        .map(|block| 8i64.pow(depth(block).min(4) as u32))
+        .collect()
+}
 
 impl<'tcx> Visitor<'tcx> for Uses<'_> {
     fn visit_local(&mut self, local: Local, context: PlaceContext, _: Location) {
         if context.is_use() {
-            self.0[local] += 1;
+            self.0[local] += self.1;
         }
     }
 }
@@ -119,6 +152,7 @@ impl Locals {
         body: &'tcx Body<'tcx>,
         blocks: &DenseBitSet<BasicBlock>,
         small: &DenseBitSet<Local>,
+        weights: &IndexVec<BasicBlock, i64>,
     ) -> Self {
         let count = body.local_decls.len();
         let empty = DenseBitSet::new_empty(count);
@@ -141,7 +175,7 @@ impl Locals {
         };
         for block in blocks.iter() {
             let data = &body.basic_blocks[block];
-            Uses(&mut locals.uses).visit_basic_block_data(block, data);
+            Uses(&mut locals.uses, weights[block] as usize).visit_basic_block_data(block, data);
             // What is in use before each statement, before the terminator, and
             // after it. This analysis runs backwards.
             let end = data.statements.len();
@@ -158,7 +192,7 @@ impl Locals {
                 }
                 locals.across_calls.union(&across);
                 let location = body.terminator_loc(block);
-                Uses(&mut locals.at_calls).visit_terminator(&data.terminator, location);
+                Uses(&mut locals.at_calls, 1).visit_terminator(&data.terminator, location);
             }
             for statement_index in (0..=end).rev() {
                 live.seek_after_primary_effect(Location {
@@ -263,6 +297,34 @@ impl Locals {
             }
         }
         chosen
+    }
+
+    /// Which locals are best kept in registers that only calls change, and in which
+    /// of these. Only `candidates` can be.
+    pub fn homes(&self, candidates: &DenseBitSet<Local>) -> Vec<(Local, usize)> {
+        let mut order: Vec<_> = candidates
+            .iter()
+            .filter(|local| !self.borrowed.contains(*local) && !self.across_calls.contains(*local))
+            .collect();
+        order.sort_by_key(|local| std::cmp::Reverse(self.uses[*local]));
+        let mut homes: Vec<(Local, usize)> = vec![];
+        for local in order {
+            let is_free = |home: &usize| {
+                let clash = |(other, at): &(Local, usize)| {
+                    at == home && self.conflicts[local].contains(*other)
+                };
+                !homes.iter().any(clash)
+            };
+            if let Some(home) = (0..HOME_COUNT).find(is_free) {
+                homes.push((local, home));
+            }
+        }
+        homes
+    }
+
+    /// How often a local is used, with weights for loops.
+    pub fn uses(&self, local: Local) -> usize {
+        self.uses[local]
     }
 
     fn conflict(&mut self, local: Local, others: &DenseBitSet<Local>) {

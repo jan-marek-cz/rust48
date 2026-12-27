@@ -104,6 +104,23 @@ code small is leaving out most of that:
   folds functions and constants that are equal. Statics are never folded.
 - Blocks that certainly lead to undefined behavior are treated as unreachable.
 
+- Two registers, R2 and R3, hold the locals that loops use most and that are not
+  needed after a call. R4 is not used at all: no source says whether the system's
+  interrupt handler keeps it.
+- A checked operation jumps to the panic itself, without making a `bool`.
+
+With `-Copt-level=2` or more, `optimize.rs` first improves the MIR. rustc's own
+passes work on generic code and cannot be called for ours, and its options for more
+inlining alone saved only 4 to 10 % of the time.
+
+- Small functions are inlined, from the bottom up, after generics are filled in.
+  `#[inline(never)]`, cold and recursive functions are not. Of the checks that debug
+  builds make for unsafe functions, only the test is inlined, not the panic.
+- Structs, tuples and enums are split into their fields. Copies, constants and
+  jumps that lead to another test of the same thing go away.
+- What earlier tests say about a number removes later ones: in `if i < n`, `i + 1`
+  cannot overflow.
+
 Integers up to 64 bits fit one 16-nibble register, so `u32` and `u64` take the
 same path. Values are zero-extended in registers. P is 0 between operations,
 which is also what the HP 48 system expects.
@@ -131,8 +148,8 @@ fix the backend, run the tests, and commit all of it together.
 
 ### 3. Milestone 1
 
-`sum_to(100)` takes 30,017 cycles without overflow checks and 36,517 with them.
-Before the work on code size, that was 78,334 and 130,718.
+`sum_to(100)` takes 17,320 cycles without overflow checks and 21,720 with them.
+In the first version, that was 78,334 and 130,718.
 
 - Integer locals, constants, `+ - & | ^`, comparisons, shifts, casts, branches.
 - Overflow checks and other panics jump to a trap the simulator reports.
@@ -151,9 +168,9 @@ Before the work on code size, that was 78,334 and 130,718.
   aligned to more than 4 bytes.
 - A real `compiler_builtins` replacement.
 - **Size.** In bytes, everything that a function needs included, with `core` and
-  the function at `-Copt-level=2`:
+  the function at `-Copt-level=2`, before the work on speed below:
 
-  | Test function | First version | Now |
+  | Test function | First version | After the work on size |
   | --- | ---: | ---: |
   | `references` | 1,502 | 873 |
   | `enums` | 3,407 | 1,413 |
@@ -161,12 +178,32 @@ Before the work on code size, that was 78,334 and 130,718.
   | `slices` (panics with formatted messages) | 29,986 | 10,020 |
   | `formatting` (numbers and `Debug`) | 136,404 | 42,051 |
 
-  `-Copt-level=s` makes it larger, not smaller. What is left:
-  - A third is still moving D1, and a quarter loads and stores. A real register
-    allocator that also uses R0 to R4 is the next big step.
-  - About a sixth of `formatting` is Unicode tables and their lookup.
+  `-Copt-level=s` makes it larger, not smaller. About a sixth of `formatting` is
+  Unicode tables and their lookup.
 
-- **Size without `core::fmt`.** Bytes again, for four builds of `core`. "No
+- **Speed.** Simulator cycles before and after the MIR optimizer, registers for
+  locals, and faster checks and multiplication:
+
+  | Program | Before | After | |
+  | --- | ---: | ---: | ---: |
+  | loop over a range | 60,311 | 21,088 | -65 % |
+  | iterator chain with a sum | 219,590 | 88,400 | -60 % |
+  | insertion sort | 496,374 | 160,587 | -68 % |
+  | sieve | 112,428 | 81,228 | -28 % |
+  | 64-bit random numbers | 138,080 | 76,500 | -45 % |
+  | drawing 10 characters | 124,143 | 81,854 | -34 % |
+  | filling 131 x 6 pixels | 150,049 | 92,093 | -39 % |
+  | `examples/hello` | 1,678,430 | 1,071,271 | -36 % |
+  | `examples/checks`, `math` | 2,538,569 | 1,806,394 | -29 % |
+
+  The average of 19 programs is 38 % fewer cycles. Programs also got 7 to 11 %
+  smaller. The examples are built with `cargo build`. With `--release` they take
+  about half the space, because `core` then has no debug assertions.
+
+  Random programs with loops, checked arithmetic, closures and arrays gave the same
+  results as on the host, over 30,000 calls at each of two optimization levels.
+
+- **Size without `core::fmt`.** Bytes again, also before the work on speed, for four builds of `core`. "No
   messages" is `-Cpanic=immediate-abort` for every crate, "small" is `core`'s
   feature `optimize_for_size`. The backend needs no changes for either, and its
   tests pass with both on. The last four rows print the same text to a hash with
@@ -239,10 +276,8 @@ Not done:
 - Programs cannot read values from the calculator's stack.
 - Waiting for a key does not save power. While a key is down, the system's handler
   takes up to 75% of the time, according to its documentation.
-- Drawing is slow: about 3 ms for a character, 0.4 ms for a byte of a filled
-  area and 4 ms for `show`, if the simulator's cycle counts are right. Iterators and
-  closures in inner loops stay calls, and values stay in memory between operations.
-  Improving that in the backend would help all programs.
+- Drawing is still slow: about 2 ms for a character, 0.2 ms for a byte of a filled
+  area and 4 ms for `show`, if the simulator's cycle counts are right.
 - A program is in memory twice while it runs, so about 60 KB is the most that fits
   a 48G+.
 - Nothing notices a stack overflow. It overwrites the output, then the program.

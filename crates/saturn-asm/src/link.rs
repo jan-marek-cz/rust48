@@ -49,6 +49,8 @@ enum Flexible {
     Call,
     /// A jump if the test holds.
     Branch(Inst),
+    /// A jump if carry has this value.
+    BranchCarry(bool),
 }
 
 impl Flexible {
@@ -57,7 +59,7 @@ impl Flexible {
     fn is_absolute(self, form: usize) -> bool {
         match self {
             Flexible::Call => form == 2,
-            Flexible::Jump | Flexible::Branch(_) => form == 3,
+            _ => form == 3,
         }
     }
 
@@ -79,6 +81,17 @@ impl Flexible {
                 let at = at + code.len() as u32;
                 let offset = offset(at, to, 2)?;
                 code.extend([offset as u8 & 0xF, (offset >> 4) as u8 & 0xF]);
+                Ok(code)
+            }
+            Flexible::BranchCarry(carry) => {
+                let short = |carry| if carry { "GOC" } else { "GONC" };
+                if form == 0 {
+                    return Ok(reference(short(carry), at, to)?.encode());
+                }
+                let jump = long(&jump, form - 1, at + 3)?;
+                let after = at + 3 + jump.len() as u32;
+                let mut code = reference(short(!carry), at, after)?.encode();
+                code.extend(jump);
                 Ok(code)
             }
             Flexible::Branch(test) => {
@@ -368,8 +381,15 @@ fn parse<'a>(
             Item::Flexible(kind, rest)
         } else if word == ".branch" {
             let (target, test) = rest.split_once(' ').ok_or_else(bad)?;
-            let test = parse_inst(test).ok().filter(Inst::is_test);
-            Item::Flexible(Flexible::Branch(test.ok_or_else(bad)?), target)
+            let kind = match test {
+                "GOC" => Flexible::BranchCarry(true),
+                "GONC" => Flexible::BranchCarry(false),
+                _ => {
+                    let test = parse_inst(test).ok().filter(Inst::is_test);
+                    Flexible::Branch(test.ok_or_else(bad)?)
+                }
+            };
+            Item::Flexible(kind, target)
         } else if word == ".loadpointer" {
             let (symbol, offset) = split_offset(rest);
             Item::LoadPointer(symbol, offset)
@@ -464,6 +484,7 @@ impl<'a> Item<'a> {
             Item::Flexible(kind, _) => match kind {
                 Flexible::Jump => 0,
                 Flexible::Call => 4,
+                Flexible::BranchCarry(_) => 3,
                 Flexible::Branch(test) => test.encode().len() as u32 + 2,
             },
             Item::LoadPointer(..) => 7,

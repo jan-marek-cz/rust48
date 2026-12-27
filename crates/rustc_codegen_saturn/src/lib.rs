@@ -27,6 +27,7 @@ mod frame;
 mod function;
 mod intrinsic;
 mod link;
+mod optimize;
 mod place;
 
 use std::any::Any;

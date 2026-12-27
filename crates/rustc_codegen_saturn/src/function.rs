@@ -13,7 +13,9 @@
 //! `#[track_caller]` functions get a pointer to the caller's location as a hidden
 //! last argument.
 
-use rustc_abi::{ExternAbi, FieldIdx, Primitive, Signedness, TagEncoding, VariantIdx, Variants};
+use rustc_abi::{
+    BackendRepr, ExternAbi, FieldIdx, Primitive, Signedness, TagEncoding, VariantIdx, Variants,
+};
 use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_middle::mir::interpret::Scalar;
@@ -30,8 +32,8 @@ use rustc_middle::ty::{self, Instance, InstanceKind, ShimKind, Ty, TyCtxt};
 use rustc_span::Spanned;
 
 use crate::data::{Address, Data};
-use crate::emit::{Emitter, Reg, State, VIRTUAL, opposite};
-use crate::frame::{Layout, Locals, Moves, has_no_effect, unused_locals};
+use crate::emit::{Emitter, Reg, State, VIRTUAL, home, opposite};
+use crate::frame::{Layout, Locals, Moves, has_no_effect, unused_locals, weights};
 use crate::place::{Base, Slot};
 
 /// Defined by the runtime. Never returns.
@@ -65,11 +67,19 @@ pub struct Lowering<'a, 'tcx> {
     live_in: IndexVec<BasicBlock, DenseBitSet<Local>>,
     /// Blocks that are never reached.
     impossible: DenseBitSet<BasicBlock>,
+    /// How often they run, roughly.
+    weights: IndexVec<BasicBlock, i64>,
+    /// Arguments that live in a register: their frame offset, and that of the
+    /// register.
+    moved: Vec<(Local, i64)>,
     /// Locals that do not matter.
     unused: DenseBitSet<Local>,
     /// Where calls want their arguments and results: locals that are used for
     /// that, and frame offsets.
     wishes: Vec<(Local, i64)>,
+    /// How often the second field of each local is used, or a high number for any
+    /// other use of the whole local.
+    flags: IndexVec<Local, usize>,
     /// How many jumps to each block there are.
     jumps: IndexVec<BasicBlock, usize>,
     /// What is known at the start of the blocks that have been jumped to.
@@ -137,9 +147,9 @@ fn truncate(value: u128, bytes: u64) -> u64 {
 pub fn lower<'tcx>(
     tcx: TyCtxt<'tcx>,
     instance: Instance<'tcx>,
+    body: &'tcx Body<'tcx>,
     data: &mut Data<'tcx>,
 ) -> Result<String> {
-    let body = tcx.instance_mir(instance.def);
     let mut fx = Lowering {
         tcx,
         instance,
@@ -153,8 +163,11 @@ pub fn lower<'tcx>(
         save: false,
         live_in: IndexVec::new(),
         impossible: DenseBitSet::new_empty(body.basic_blocks.len()),
+        weights: IndexVec::new(),
+        moved: vec![],
         unused: DenseBitSet::new_empty(body.local_decls.len()),
         wishes: vec![],
+        flags: IndexVec::from_elem(0, &body.local_decls),
         jumps: IndexVec::from_elem(0, &body.basic_blocks),
         starts: IndexVec::new(),
         panics: false,
@@ -178,6 +191,7 @@ pub fn lower<'tcx>(
             todo.push(next);
         }
     }
+    fx.weights = weights(body, &blocks);
     let ends = || blocks.iter().map(|b| &body.basic_blocks[b].terminator.kind);
     let calls = ends().any(|end| {
         matches!(
@@ -195,6 +209,7 @@ pub fn lower<'tcx>(
     });
 
     fx.unused = unused_locals(body, &blocks);
+    Flags(&mut fx.flags).visit_body(body);
 
     // The return value and the arguments have fixed places.
     let mut depth = 0;
@@ -273,7 +288,7 @@ pub fn lower<'tcx>(
             small.insert(local);
         }
     }
-    let locals = Locals::new(tcx, body, &blocks, &small);
+    let locals = Locals::new(tcx, body, &blocks, &small, &fx.weights);
     fx.live_in = locals.live_in.clone();
 
     // What several jumps to a block have to agree on must be in memory.
@@ -291,9 +306,13 @@ pub fn lower<'tcx>(
     let mut moves: Option<Moves> = None;
     let mut best: Option<Emitter> = None;
     let mut below = vec![];
+    let mut homes: Vec<(Local, usize)> = vec![];
+    let mut retries = 4;
     loop {
         let wanted = mentioned.iter().filter(|local| {
-            in_memory.contains(*local) && !below.iter().any(|(other, _)| other == local)
+            in_memory.contains(*local)
+                && !below.iter().any(|(other, _)| other == local)
+                && !homes.iter().any(|(other, _)| other == local)
         });
         let wanted = wanted
             .map(|local| (local, sizes[local]))
@@ -326,6 +345,13 @@ pub fn lower<'tcx>(
         for (local, offset) in &below {
             fx.slots[*local] = *offset;
         }
+        fx.moved.clear();
+        for &(local, index) in &homes {
+            if depths[local].is_some() {
+                fx.moved.push((local, fx.slots[local]));
+            }
+            fx.slots[local] = home(index);
+        }
         fx.wishes.clear();
         fx.location = location.map(|depth| size - depth);
         fx.return_slot = size - return_slot.1;
@@ -340,8 +366,10 @@ pub fn lower<'tcx>(
         let out = std::mem::take(&mut fx.out);
         if !out.spilled.is_empty() {
             if best.is_some() {
-                // Rare, and there is a result already.
-                break;
+                if retries == 0 {
+                    break;
+                }
+                retries -= 1;
             }
             let before = in_memory.count();
             for offset in out.spilled {
@@ -358,7 +386,7 @@ pub fn lower<'tcx>(
             continue;
         }
         let first = best.is_none();
-        if best.as_ref().is_none_or(|best| out.size < best.size) {
+        if best.as_ref().is_none_or(|best| out.cost < best.cost) {
             best = Some(out);
         }
         if !first {
@@ -368,11 +396,44 @@ pub fn lower<'tcx>(
         // records how D1 moves between them, and the last one makes use of it.
         fx.wishes.retain(|(local, _)| mentioned.contains(*local));
         below = locals.below_frame(&fx.wishes, &sizes);
+        let mut candidates = DenseBitSet::new_empty(body.local_decls.len());
+        for local in in_memory.iter() {
+            let is_below = below.iter().any(|(other, _)| *other == local);
+            let layout = fx.layout(fx.mono(body.local_decls[local].ty))?;
+            let is_argument = fixed.iter().any(|(other, _)| *other == local);
+            let is_useful = if is_argument {
+                local != RETURN_PLACE && locals.uses(local) > 3
+            } else {
+                mentioned.contains(local)
+            };
+            if !is_below
+                && is_useful
+                && matches!(layout.backend_repr, BackendRepr::Scalar(_))
+                && small.contains(local)
+            {
+                candidates.insert(local);
+            }
+        }
+        homes = locals.homes(&candidates);
         tracing = true;
     }
     let (text, shared) = best.expect("the loop only ends with a result").finish();
     fx.data.shared.extend(shared);
     Ok(text)
+}
+
+/// See `Lowering::flags`.
+struct Flags<'a>(&'a mut IndexVec<Local, usize>);
+
+impl<'tcx> Visitor<'tcx> for Flags<'_> {
+    fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, _: Location) {
+        self.0[place.local] += match place.projection.first() {
+            Some(PlaceElem::Field(FieldIdx::ONE, _)) => 1,
+            Some(PlaceElem::Field(..)) => 0,
+            None if context.is_mutating_use() && !context.is_borrow() => 0,
+            _ => 100,
+        };
+    }
 }
 
 /// Collects the locals that the code of a block refers to.
@@ -407,6 +468,15 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 self.out.copy_place(&from, &field, layout.size.bytes());
             }
         }
+        self.out.weight = 1;
+        for (local, from) in self.moved.clone() {
+            let to = self.place(local.into())?;
+            let bytes = to.layout.size.bytes();
+            self.out.clean = true;
+            self.out
+                .copy_place(&Slot::frame(from, to.layout), &to, bytes);
+        }
+        self.out.new_statement();
         if self.jumps[BasicBlock::ZERO] > 0 {
             self.starts[BasicBlock::ZERO] = Some(State::cursor_only(self.out.cursor()));
         } else {
@@ -422,6 +492,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
             }
             let start = self.starts[block].clone().expect("jumped to before");
             self.out.block(label(block), start);
+            self.out.weight = self.weights[block];
             let data = &body.basic_blocks[block];
             self.block(block, data)?;
             let next = self.successors(data);
@@ -539,6 +610,9 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 && let Some(condition) = self.condition(statement, data)?
             {
                 return self.branch_on(&condition, data);
+            }
+            if Some(i) == last && self.compute_or_panic(statement, &data.terminator.kind)? {
+                return Ok(());
             }
             self.statement(statement)?;
         }
@@ -827,7 +901,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
         })
     }
 
-    fn value(&mut self, operand: &Operand<'tcx>) -> Result<Value<'tcx>> {
+    pub fn value(&mut self, operand: &Operand<'tcx>) -> Result<Value<'tcx>> {
         match operand {
             Operand::Copy(place) | Operand::Move(place) => Ok(Value::Place(self.place(*place)?)),
             Operand::Constant(constant) => {
@@ -1029,7 +1103,8 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 };
                 if let Some(op) = checked {
                     if op == '*' {
-                        self.checked_multiply(int, left, right)?;
+                        let overflow = self.checked_multiply(int, left, right)?;
+                        self.out.test_to_c(overflow);
                     } else {
                         self.load_both(left, right)?;
                         self.checked(op, int);
@@ -1576,6 +1651,14 @@ impl<'tcx> Lowering<'_, 'tcx> {
             self.load(Reg::A, left)?;
             return Ok(format!("?A{sign}0 W"));
         }
+        if int.bytes == 1 && (!int.signed || matches!(op, BinOp::Eq | BinOp::Ne)) {
+            // Nothing above the byte matters.
+            self.raw = true;
+            let result = self.load_both(left, right);
+            self.raw = false;
+            result?;
+            return Ok(test(op).replace('W', "B"));
+        }
         self.load_for_comparison(op, int, left, right)?;
         Ok(test(op).into())
     }
@@ -1647,20 +1730,15 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 return Ok(Reg::A);
             }
         }
-        if matches!(op, BinOp::Mul | BinOp::MulUnchecked) {
-            // Garbage would only make this slower.
-            self.load_both(left, right)?;
-        } else {
-            self.load_operands(left, right)?;
-        }
+        self.load_operands(left, right)?;
         let widths = [Reg::A, Reg::C].map(|reg| self.out.is_clean(reg, int.bytes));
         match op {
             BinOp::Add | BinOp::AddUnchecked => self.out.compute("A=A+C", int.bytes),
             BinOp::Sub | BinOp::SubUnchecked => self.out.compute("A=A-C", int.bytes),
-            BinOp::Mul | BinOp::MulUnchecked => self.out.multiply(),
+            BinOp::Mul | BinOp::MulUnchecked => self.out.multiply(int.bytes),
             BinOp::BitAnd => self.out.op("A=A&C W"),
             BinOp::BitOr => self.out.op("A=A!C W"),
-            BinOp::BitXor => self.out.xor(),
+            BinOp::BitXor => self.out.xor(int.bytes),
             _ => return Err(format!("the {op:?} operator")),
         }
         if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) && widths == [true, true] {
@@ -1808,21 +1886,21 @@ impl<'tcx> Lowering<'_, 'tcx> {
         if remainder {
             self.out.op("A=R0");
         } else {
-            self.out.ops(&["R2=A", "A=R0", "C=R1"]);
-            self.out.xor();
-            self.out.op("C=R2");
+            self.out.ops(&["C=A W", "D=C W", "A=R0", "C=R1"]);
+            self.out.xor(8);
+            self.out.op("C=D W");
         }
         self.out.negate_if(Reg::C, Reg::A);
         Ok(Reg::C)
     }
 
-    /// `A = left * right`, and C = 1 if that overflowed, else 0.
+    /// `A = left * right`. Returns a test for whether that overflowed.
     fn checked_multiply(
         &mut self,
         int: Int,
         left: &Operand<'tcx>,
         right: &Operand<'tcx>,
-    ) -> Result<()> {
+    ) -> Result<&'static str> {
         if int.bytes > 4 {
             return Err("checked 64-bit multiplication".into());
         }
@@ -1833,14 +1911,81 @@ impl<'tcx> Lowering<'_, 'tcx> {
         self.load(Reg::A, left)?;
         self.extend(int, 8);
         self.out.op("C=R0");
-        self.out.multiply();
+        self.out.multiply(8);
         self.out.op("R0=A");
         self.out.const_c(truncate(u64::MAX.into(), int.bytes));
         self.out.op("A=A&C W");
         self.extend(int, 8);
         self.out.op("C=R0");
-        self.out.test_to_c("?A#C W");
-        Ok(())
+        Ok("?A#C W")
+    }
+
+    /// Computes the first field of a checked operation that `end` checks
+    /// for overflow, if nothing else needs to know whether there was one.
+    fn compute_or_panic(
+        &mut self,
+        statement: &Statement<'tcx>,
+        end: &TerminatorKind<'tcx>,
+    ) -> Result<bool> {
+        let (
+            StatementKind::Assign(assign),
+            TerminatorKind::Assert {
+                cond,
+                expected: false,
+                target,
+                ..
+            },
+        ) = (&statement.kind, end)
+        else {
+            return Ok(false);
+        };
+        let (dest, Rvalue::BinaryOp(op, operands)) = &**assign else {
+            return Ok(false);
+        };
+        let op = match op {
+            BinOp::AddWithOverflow => '+',
+            BinOp::SubWithOverflow => '-',
+            BinOp::MulWithOverflow => '*',
+            _ => return Ok(false),
+        };
+        let flag = cond
+            .place()
+            .filter(|flag| matches!(flag.projection[..], [PlaceElem::Field(FieldIdx::ONE, _)]));
+        let Some(result) = dest.as_local() else {
+            return Ok(false);
+        };
+        if flag.is_none_or(|flag| flag.local != result) || self.flags[result] != 1 {
+            return Ok(false);
+        }
+        let (left, right) = &**operands;
+        let int = self.int(self.operand_ty(left))?;
+        let dest = self.place(*dest)?;
+        let field = self.field(dest.layout, 0);
+        let dest = dest.part(0, field);
+        self.out.clean = dest.frame_offset().is_some_and(|at| at >= VIRTUAL);
+        if op != '*' {
+            self.load_operands(left, right)?;
+        }
+        let clean = self.out.is_clean(Reg::A, int.bytes);
+        if op == '*' {
+            let overflow = self.checked_multiply(int, left, right)?;
+            self.panic_if(overflow);
+        } else if int.signed {
+            let name = if op == '+' { "add" } else { "subtract" };
+            let name = format!("{name}_or_panic{}", int.bytes);
+            self.out
+                .call_shared(&name, |out| checked_signed(out, op, int, true));
+            if clean {
+                self.out.assume_clean(Reg::A, int.bytes);
+            }
+        } else {
+            self.out.narrow(op, int.bytes);
+            self.panic_if("GOC");
+        }
+        self.out.put(Reg::A, &dest, int.bytes);
+        self.out.new_statement();
+        self.goto(*target);
+        Ok(true)
     }
 
     /// `A = A op C`, and C = 1 if that overflowed, else 0.
@@ -1850,7 +1995,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
             let name = if op == '+' { "add" } else { "subtract" };
             self.out
                 .call_shared(&format!("checked_{name}{}", int.bytes), |out| {
-                    checked_signed(out, op, int);
+                    checked_signed(out, op, int, false);
                 });
             self.out.assume_clean(Reg::C, 1);
         } else {
@@ -2199,26 +2344,30 @@ impl<'tcx> Lowering<'_, 'tcx> {
     }
 }
 
-/// See `checked`.
-fn checked_signed(out: &mut Emitter, op: char, int: Int) {
-    // R0 is the result, R1 the left operand. Overflow happened if the left
-    // operand's sign differs from the result's, and the right operand's sign
-    // differs from the result's (+) or the left operand's (-).
-    let end = out.new_label();
-    out.op("R1=A");
-    out.narrow(op, int.bytes);
-    out.op("R0=A");
-    if op == '-' {
-        out.op("A=R1");
+/// `A = A op C` for signed integers, which panics or sets C to 1 if that
+/// overflowed. If not, C is 0.
+fn checked_signed(out: &mut Emitter, op: char, int: Int, panics: bool) {
+    // With A's sign bit flipped, carry says whether this overflowed if C is not
+    // negative, and the opposite if it is.
+    let [carry, fine, overflow] = [(); 3].map(|()| out.new_label());
+    out.op(format_args!("P= {}", 2 * int.bytes - 1));
+    out.ops(&["B=C WP", "LC(1) 8", "A=A+C P", "C=B P"]);
+    out.op(format_args!("A=A{op}C WP"));
+    out.op(format_args!("GOC {carry}"));
+    out.op("C=C+C P");
+    out.op(format_args!("GONC {fine}"));
+    out.label(&overflow);
+    if panics {
+        out.op(".jump __ferrosat_panic");
+    } else {
+        out.ops(&["LC(1) 8", "A=A+C P", "P= 0", "C=0 W", "C=C+1 A", "RTN"]);
     }
-    out.xor_inline();
-    out.ops(&["R2=A", "A=R0", "C=R1"]);
-    out.xor_inline();
-    out.ops(&["C=R2", "A=A&C W"]);
-    out.const_c(int.sign_bit());
-    out.ops(&["A=A&C W", "C=0 W"]);
-    out.branch_if("?A=0 W", &end);
-    out.op("LC(1) 1");
-    out.label(&end);
-    out.op("A=R0");
+    out.label(&carry);
+    out.op("C=C+C P");
+    out.op(format_args!("GONC {overflow}"));
+    out.label(&fine);
+    out.ops(&["LC(1) 8", "A=A+C P", "P= 0"]);
+    if !panics {
+        out.op("C=0 W");
+    }
 }

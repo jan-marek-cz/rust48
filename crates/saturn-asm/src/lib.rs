@@ -16,6 +16,7 @@
 //!  .jump name               the shortest jump that reaches a label or symbol
 //!  .call name               the same for calls
 //!  .branch name ?A=0 W      a jump of any distance if the test holds
+//!  .branch name GOC         the same if carry is set, or with GONC, if it is not
 //!  .loadpointer name+2      LC(5) with a byte address, plus bytes
 //! .foldable                 anywhere inside: may be the same as others that are
 //!                           equal and foldable

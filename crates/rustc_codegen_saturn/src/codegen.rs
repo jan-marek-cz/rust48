@@ -5,6 +5,7 @@ use std::fs;
 
 use crate::data::Data;
 use crate::function;
+use crate::optimize::Optimizer;
 use rustc_attr_ir::Linkage;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, ModuleKind};
 use rustc_middle::mono::MonoItem;
@@ -24,6 +25,12 @@ fn codegen_units(tcx: TyCtxt<'_>) -> CompiledModules {
     let units = tcx.collect_and_partition_mono_items(()).codegen_units;
     let linking = tcx.sess.opts.output_types.should_link();
     let mut combined = String::new();
+    let items = units.iter().flat_map(|unit| unit.items().keys());
+    let functions = items.filter_map(|item| match item {
+        MonoItem::Fn(instance) => Some(*instance),
+        _ => None,
+    });
+    let mut optimizer = Optimizer::new(tcx, functions.collect());
     let modules = units
         .iter()
         .map(|unit| {
@@ -32,14 +39,23 @@ fn codegen_units(tcx: TyCtxt<'_>) -> CompiledModules {
             for (item, info) in unit.items_in_deterministic_order(tcx) {
                 let symbol = item.symbol_name(tcx).name;
                 let result = match item {
-                    MonoItem::Fn(instance) => function::lower(tcx, instance, &mut data),
+                    MonoItem::Fn(instance) => {
+                        let body = optimizer.body(instance);
+                        function::lower(tcx, instance, body, &mut data)
+                    }
                     MonoItem::Static(def_id) => data.static_item(def_id),
                     MonoItem::GlobalAsm(_) => Err("global_asm!".to_owned()),
                 };
                 writeln!(asm, "* {item}").unwrap();
-                // Inlined functions repeat in every unit that uses them.
-                let internal = info.linkage == Linkage::Internal;
-                let scope = if internal { ".local" } else { ".global" };
+                // Functions like `#[inline]` ones repeat in every unit that uses
+                // them. Because the optimizer inlines others, more units may.
+                let repeats = info.linkage == Linkage::Internal;
+                let is_function = matches!(item, MonoItem::Fn(_));
+                let scope = if repeats && is_function {
+                    ".shared"
+                } else {
+                    ".global"
+                };
                 writeln!(asm, "{scope} {symbol}").unwrap();
                 if let MonoItem::Fn(_) = item {
                     // Rust does not promise that functions have different

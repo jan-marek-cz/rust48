@@ -371,16 +371,16 @@ impl Emitter {
         place.is_in_frame() || Self::is_simple(place)
     }
 
-    /// Stores 1 to 8 bytes, keeping A and C.
+    /// Stores 1 to 8 bytes, keeping A and C, but not B.
     pub fn store_place(&mut self, reg: Reg, place: &Slot, bytes: u64) {
         if place.is_in_frame() {
             self.put(reg, place, bytes);
             return;
         }
         let kept = self.state.clone();
-        self.ops(&["R1=A", "R2=C"]);
+        self.ops(&["R1=A", "B=C W"]);
         self.point(place);
-        self.ops(&["A=R1", "C=R2"]);
+        self.ops(&["A=R1", "C=B W"]);
         self.keep_values(kept);
         self.write(reg, bytes);
     }

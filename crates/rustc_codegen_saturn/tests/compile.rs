@@ -17,6 +17,8 @@ mod abstractions;
 mod calls;
 #[path = "fixtures/integers.rs"]
 mod integers;
+#[path = "fixtures/loops.rs"]
+mod loops;
 #[path = "fixtures/memory.rs"]
 mod memory;
 #[path = "fixtures/milestone1.rs"]
@@ -30,6 +32,9 @@ const RUNTIME: &str = ".global __ferrosat_panic\n GOVLNG #FFFF0";
 static LIBS: LazyLock<PathBuf> = LazyLock::new(|| build_libs("debug", "0"));
 /// The same, optimised: rustc then gives the backend quite different code.
 static OPTIMISED: LazyLock<PathBuf> = LazyLock::new(|| build_libs("optimised", "2"));
+
+/// The libraries and the optimisation level that go together.
+const SETUPS: [(&LazyLock<PathBuf>, &str); 2] = [(&LIBS, "1"), (&OPTIMISED, "2")];
 
 fn build_libs(name: &str, opt_level: &str) -> PathBuf {
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -293,8 +298,19 @@ fn integers_match_the_host() {
     entries.extend(names(integers::narrow::i32::ALL));
     entries.extend(names(integers::u64::ALL));
     entries.extend(names(integers::i64::ALL));
-    let program = compile("integers", &entries, true);
-    let mut machine = Machine::new(&program);
+    // As different threads, because this takes a while.
+    std::thread::scope(|scope| {
+        for (libs, opt_level) in SETUPS {
+            let entries = &entries;
+            scope.spawn(move || {
+                check_integers(&compile_with(libs, opt_level, "integers", entries, true));
+            });
+        }
+    });
+}
+
+fn check_integers(program: &Program) {
+    let mut machine = Machine::new(program);
     check_type!(machine, integers::u8::ALL, u8, u8);
     check_type!(machine, integers::narrow::u8::ALL, u8, u8);
     check_type!(machine, integers::i8::ALL, i8, u8);
@@ -333,34 +349,36 @@ fn calls_match_the_host() {
     ];
     let mut entries = names(&functions);
     entries.extend(["depth", "fibonacci"]);
-    let program = compile("calls", &entries, true);
-    let mut machine = Machine::new(&program);
-    let mut check = |name, host: fn(u32, u32) -> u32, a: u32, b: u32| {
-        let expected = Outcome::Returned(host(a, b).into());
-        assert_eq!(
-            machine.call(name, &[a.into(), b.into()], 4),
-            expected,
-            "{name}({a}, {b})"
-        );
-    };
+    for (libs, opt_level) in SETUPS {
+        let program = compile_with(libs, opt_level, "calls", &entries, true);
+        let mut machine = Machine::new(&program);
+        let mut check = |name, host: fn(u32, u32) -> u32, a: u32, b: u32| {
+            let expected = Outcome::Returned(host(a, b).into());
+            assert_eq!(
+                machine.call(name, &[a.into(), b.into()], 4),
+                expected,
+                "{name}({a}, {b})"
+            );
+        };
 
-    let mut random = Random(7);
-    let mut inputs = vec![(0, 0), (1, 0), (0, 1), (u32::MAX, 0), (0, u32::MAX), (5, 5)];
-    inputs.extend((0..100).map(|_| (random.next() as u32, random.next() as u32)));
-    for (name, host) in functions {
-        for &(a, b) in &inputs {
-            let (a, b) = if name == "mutual" {
-                (a % 40, b % 40)
-            } else {
-                (a, b)
-            };
-            check(name, host, a, b);
+        let mut random = Random(7);
+        let mut inputs = vec![(0, 0), (1, 0), (0, 1), (u32::MAX, 0), (0, u32::MAX), (5, 5)];
+        inputs.extend((0..100).map(|_| (random.next() as u32, random.next() as u32)));
+        for (name, host) in functions {
+            for &(a, b) in &inputs {
+                let (a, b) = if name == "mutual" {
+                    (a % 40, b % 40)
+                } else {
+                    (a, b)
+                };
+                check(name, host, a, b);
+            }
         }
+        for n in [0, 1, 7, 8, 9, 200] {
+            check("depth", calls::depth, n, 5);
+        }
+        check("fibonacci", calls::fibonacci, 10, 0);
     }
-    for n in [0, 1, 7, 8, 9, 200] {
-        check("depth", calls::depth, n, 5);
-    }
-    check("fibonacci", calls::fibonacci, 10, 0);
 }
 
 #[test]
@@ -435,6 +453,20 @@ fn abstractions_match_the_host() {
         ("formatting", abstractions::formatting),
     ];
     check_functions("abstractions", &functions);
+}
+
+#[test]
+fn loops_match_the_host() {
+    let functions: [Function; 7] = [
+        ("known_ranges", loops::known_ranges),
+        ("unrelated_ranges", loops::unrelated_ranges),
+        ("changing_ranges", loops::changing_ranges),
+        ("nested", loops::nested),
+        ("limits", loops::limits),
+        ("captured", loops::captured),
+        ("small_copies", loops::small_copies),
+    ];
+    check_functions("loops", &functions);
 }
 
 #[test]
