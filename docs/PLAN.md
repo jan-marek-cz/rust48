@@ -164,8 +164,29 @@ Before the work on code size, that was 78,334 and 130,718.
   `-Copt-level=s` makes it larger, not smaller. What is left:
   - A third is still moving D1, and a quarter loads and stores. A real register
     allocator that also uses R0 to R4 is the next big step.
-  - Give programs a `core` without panic messages.
   - About a sixth of `formatting` is Unicode tables and their lookup.
+
+- **Size without `core::fmt`.** Bytes again, for four builds of `core`. "No
+  messages" is `-Cpanic=immediate-abort` for every crate, "small" is `core`'s
+  feature `optimize_for_size`. The backend needs no changes for either, and its
+  tests pass with both on. The last four rows print the same text to a hash with
+  `core::fmt` and with [ufmt](https://github.com/japaric/ufmt) 0.2. That program
+  takes 295 bytes without formatting.
+
+  | Test function | Standard | No messages | Small | Both |
+  | --- | ---: | ---: | ---: | ---: |
+  | `slices` | 10,020 | 878 | 5,192 | 878 |
+  | `adapters` | 5,110 | 3,926 | 5,110 | 3,926 |
+  | `formatting` | 42,051 | 35,795 | 36,363 | 31,903 |
+  | one `u32`, `core::fmt` | 13,851 | 10,362 | 7,934 | 6,380 |
+  | one `u32`, ufmt | 643 | 643 | 643 | 643 |
+  | numbers and a struct, `core::fmt` | 29,400 | 24,346 | 23,702 | 20,463 |
+  | numbers and a struct, ufmt | 14,585 | 5,301 | 9,773 | 5,301 |
+
+  ufmt needs "no messages" to stay small: one bounds check in its hexadecimal
+  code otherwise brings in `core::fmt`. It has no padding, and types need its own
+  `uDebug` and `uDisplay`. "Small" makes `core::fmt` print numbers up to 46 %
+  slower.
 
 ### 5. `hp48-rt` and hardware
 
