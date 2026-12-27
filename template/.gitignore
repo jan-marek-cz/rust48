@@ -1,2 +1,4 @@
 /target
 *.hp
+# A link, which is different on every computer.
+/ferrosat

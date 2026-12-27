@@ -29,15 +29,11 @@ cargo test --workspace
 ```sh
 cargo build --workspace
 cd examples/hello
-RUSTFLAGS="-Zcodegen-backend=$PWD/../../target/debug/librustc_codegen_saturn.so" cargo build
+cargo run
 ```
 
-That makes `target/saturn-hp48-none/debug/hello`, a binary file for the HP 48. Try
-it in the simulator first:
-
-```sh
-../../target/debug/saturn-sim target/saturn-hp48-none/debug/hello
-```
+That makes `target/saturn-hp48-none/debug/hello`, a binary file for the HP 48, and runs
+it in the simulator.
 
 The examples are set up for small programs, with overflow checks and panic messages:
 see `[profile.dev]` in `Cargo.toml` and `build-std-features` in `.cargo/config.toml`.
@@ -77,7 +73,7 @@ With a wrong argument, that stays on the stack below the message. In the simulat
 `--push` puts something on the stack:
 
 ```sh
-../../target/debug/saturn-sim target/saturn-hp48-none/debug/prime --push 1000
+cargo run --bin prime -- --push 1000
 ```
 
 `examples/draw` uses the screen and the keys: draw with the arrow keys, ENTER raises
@@ -85,7 +81,7 @@ and lowers the pen, DEL clears, ON quits. For the simulator, add numbers of keys
 press, counted from the top left. It prints the display at the end:
 
 ```sh
-../../target/debug/saturn-sim target/saturn-hp48-none/debug/draw 18 17 45
+cargo run -- 18 17 45
 ```
 
 ## License

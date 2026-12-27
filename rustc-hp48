@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Cargo runs this in place of rustc, see `rustc-wrapper` in the `.cargo/config.toml` of
+# the examples. It adds the compiler backend for programs for the HP 48. In Cargo's
+# settings, its path would have to be absolute.
+set -euo pipefail
+
+for argument in "$@"; do
+    if [[ $argument == *saturn-hp48-none* ]]; then
+        root=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+        backend=$root/target/debug/librustc_codegen_saturn.so
+        if [ ! -e "$backend" ]; then
+            echo "error: Ferrosat is not built. Run \`cargo build --workspace\` in $root" >&2
+            exit 1
+        fi
+        exec "$@" "-Zcodegen-backend=$backend"
+    fi
+done
+exec "$@"

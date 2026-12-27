@@ -139,5 +139,10 @@ cp target/saturn-hp48-none/debug/square square.hp
 
 - **After an update of Ferrosat**: run `cargo build --workspace` there, and `cargo clean`
   in your project. Cargo does not notice that the compiler changed.
-- **After moving Ferrosat, or on another computer**: the paths in `Cargo.toml` and
-  `.cargo/config.toml` of your project are those of the old place. Correct them.
+- **After moving Ferrosat, or on another computer**: `ferrosat` in your project is a link
+  to the old place, or is missing. Git ignores it, and nothing else in the project depends
+  on the computer. Make a new one there:
+
+  ```sh
+  ln -sfn /path/to/ferrosat ferrosat
+  ```

@@ -16,7 +16,6 @@ name=$(basename "$project")
 [[ $name =~ ^[a-z][a-z0-9_-]*$ ]] ||
     fail "\`$name\` is not a good name: use small letters, digits, - and _"
 [ ! -e "$project" ] || fail "$project exists already"
-[[ $root != *[\"\\]* ]] || fail "the path of Ferrosat must not contain \" or \\"
 
 echo "Building Ferrosat..."
 (cd "$root" && cargo build --workspace)
@@ -25,11 +24,9 @@ echo "Building Ferrosat..."
 
 mkdir -p "$project/src" "$project/.cargo"
 for file in Cargo.toml .cargo/config.toml .gitignore src/main.rs; do
-    text=$(<"$root/template/$file")
-    text=${text//"{{name}}"/"$name"}
-    text=${text//"{{ferrosat}}"/"$root"}
-    printf '%s\n' "$text" >"$project/$file"
+    sed "s/{{name}}/$name/" "$root/template/$file" >"$project/$file"
 done
+ln -s "$root" "$project/ferrosat"
 cp "$root/rust-toolchain.toml" "$project/"
 
 cat <<END

@@ -1,5 +1,10 @@
 [build]
 target = "../../crates/rustc_codegen_saturn/targets/saturn-hp48-none.json"
+rustc-wrapper = "../../rustc-hp48"
+
+# `cargo run` starts the simulator.
+[target.saturn-hp48-none]
+runner = ["../../target/debug/saturn-sim"]
 
 [unstable]
 build-std = ["core"]
