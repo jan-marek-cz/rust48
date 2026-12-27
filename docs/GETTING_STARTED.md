@@ -117,6 +117,7 @@ For the details, see the comments in `crates/hp48-rt/src`. The examples show mos
 | `examples/hello` | text and a loop |
 | `examples/stack` | numbers, strings and lists from the stack |
 | `examples/draw` | display and keys |
+| `examples/snake` | a game: time, random numbers, showing only what changed, a larger stack |
 | `examples/checks` | panics, `exit`, larger calculations |
 
 Some Rust does not work yet, above all `f32` and `f64`. The compiler says so if a program

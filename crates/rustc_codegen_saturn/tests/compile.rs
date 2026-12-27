@@ -856,6 +856,30 @@ fn interactive(libs: &Path, opt_level: &str) {
     let run = run_program(libs, opt_level, &source, name, &args);
     assert_eq!(run.outcome, hp48::Outcome::NoMemory);
 
+    // Hits the wall, starts again, turns, pauses, and ends.
+    let ms = |ms| ms * (hp48::CYCLES_PER_SECOND / 1000);
+    #[rustfmt::skip]
+    let keys = [(1000, 25), (8000, 25), (9000, 11), (9500, 25), (11000, 25), (11400, hp48::ON)];
+    let events = keys.map(|(time, key)| [(ms(time), Press(key)), (ms(time + 50), Release(key))]);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/snake/src/main.rs");
+    let mut looks = Vec::new();
+    let run = run_interactive(
+        libs,
+        opt_level,
+        &source,
+        "snake",
+        &["-Clink-arg=--stack=6144"],
+        &[],
+        events.as_flattened(),
+        &mut |display| looks.push(*display),
+    );
+    assert_eq!(run.outcome, output("Snake, best score: 0\n".into()));
+    let dark = |display: &hp48::Display| display.as_flattened().iter().filter(|p| **p).count();
+    // While it pauses, nothing changes. The snake is 4 cells long before and after.
+    assert_eq!(looks[7], looks[8]);
+    assert_eq!(dark(&looks[5]), dark(&looks[10]));
+    assert!(looks[5] != looks[6] && looks[8] != looks[10]);
+
     // One after the other.
     let mut events = Vec::new();
     let mut expected = String::new();
@@ -882,7 +906,6 @@ fn interactive(libs: &Path, opt_level: &str) {
     expected += "On None false false\n";
     assert_eq!(start("keys", &events).0, output(expected));
 
-    let ms = |ms| ms * (hp48::CYCLES_PER_SECOND / 1000);
     let events = [
         (ms(300), Press(1)),
         (ms(310), Release(1)),
