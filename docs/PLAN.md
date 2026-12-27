@@ -216,8 +216,8 @@ Emu48 for Android with a real ROM. The rest is only tested in the simulator:
 
 Next:
 
-- Run a panic, `exit`, too little memory and repeated runs in the emulator too:
-  `hello` uses none of these paths.
+- Run `examples/checks` in the emulator too: a panic, `exit`, too little memory,
+  arithmetic and repeated runs. `hello` uses none of these paths.
 - Run `hello` on an HP 48G+.
 - Compare the simulator's cycle counts with the real time.
 

@@ -44,6 +44,17 @@ make a backup, and use an emulator first. In Emu48, use "Load Object...". After
 loading the file into a variable, or transferring it with Kermit in binary mode,
 evaluate the variable. The output is a string on level 1.
 
+`examples/checks` has programs for what `hello` does not show. Build them the same
+way, there. Expected results:
+
+| File | On level 1 after EVAL |
+|---|---|
+| `math` | `Run 1, 16 checks` and `All OK`, every time |
+| `message` | `Before the panic`, the place in the source, `the answer is 42` |
+| `index` | `Before the bad index`, `panicked: overflow, bad index or similar` |
+| `exit` | `exit works` |
+| `nomem` | no text, but the error "Insufficient Memory" (needs a calculator with at most 128 KB) |
+
 ## License
 
 MIT or Apache-2.0, at your option.

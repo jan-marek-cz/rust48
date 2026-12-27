@@ -521,6 +521,24 @@ fn programs_for_the_calculator() {
                 assert_eq!(case("long", "-Clink-arg=--output=10"), output("0123456789"));
                 let too_much = "-Clink-arg=--stack=200000";
                 assert_eq!(case("nothing", too_much), hp48::Outcome::NoMemory);
+
+                let check = |check: &str, args: &[&str]| {
+                    let source = root.join(format!("examples/checks/src/bin/{check}.rs"));
+                    let name = format!("{kind}-check-{check}");
+                    run_program(libs, opt_level, &source, &name, args).outcome
+                };
+                // Too big for the calculator's memory if hardly optimised.
+                if kind == "optimised" {
+                    let text = "Run 1, 16 checks\nAll OK";
+                    assert_eq!(check("math", &[]), output(text));
+                }
+                assert_eq!(check("exit", &[]), output("exit works"));
+                let text = "Before the bad index\npanicked: overflow, bad index or similar";
+                assert_eq!(check("index", &[]), output(text));
+                let text = check("message", &[]);
+                assert!(format!("{text:?}").contains("the answer is 42"), "{text:?}");
+                let stack = "-Clink-arg=--stack=130000";
+                assert_eq!(check("nomem", &[stack]), hp48::Outcome::NoMemory);
             });
         }
     });
