@@ -24,8 +24,8 @@ Only if a program needs it:
 
 ## 3. Smaller and faster
 
-- [ ] Shorter function entry and exit, fewer moves of D1, repeated code only once.
-      A guess is 5 to 15 %.
+- [ ] Fewer moves of D1. Perhaps a few percent, now that repeated code is there only
+      once.
 - [ ] Faster drawing. By the simulator's cycle counts, a character takes about 2 ms, a
       byte of a filled area 0.2 ms, and `show` 4 ms.
 - [ ] Pass arguments in registers.

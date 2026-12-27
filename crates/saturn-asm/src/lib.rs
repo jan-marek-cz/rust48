@@ -36,6 +36,7 @@ mod archive;
 pub mod hp48;
 mod inst;
 mod link;
+mod outline;
 mod parse;
 
 pub use archive::objects;
