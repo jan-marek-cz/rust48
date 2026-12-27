@@ -1,7 +1,7 @@
 # rust48
 
-Experimental Rust compiler backend for the HP Saturn CPU (HP 48G/G+/GX). It compiles a
-`no_std` subset of Rust to machine code for the calculator.
+Rust compiler backend for the HP Saturn CPU (HP 48G/G+/GX). It compiles a `no_std`
+subset of Rust to machine code for the calculator.
 
 ```rust
 //! Draws a planet with a ring, and waits for a key.
