@@ -183,8 +183,8 @@ Before the work on code size, that was 78,334 and 130,718.
   | numbers and a struct, `core::fmt` | 29,400 | 24,346 | 23,702 | 20,463 |
   | numbers and a struct, ufmt | 14,585 | 5,301 | 9,773 | 5,301 |
 
-  ufmt needs "no messages" to stay small: one bounds check in its hexadecimal
-  code otherwise brings in `core::fmt`. It has no padding, and types need its own
+  ufmt needs "no messages" to stay small if a program prints hexadecimal numbers:
+  the check of one slice range there otherwise brings in `core::fmt`. It has no padding, and types need its own
   `uDebug` and `uDisplay`. "Small" makes `core::fmt` print numbers up to 46 %
   slower.
 
