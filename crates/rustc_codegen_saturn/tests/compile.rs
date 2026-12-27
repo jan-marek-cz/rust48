@@ -953,8 +953,22 @@ fn interactive(libs: &Path, opt_level: &str) {
     let run = run_program(libs, opt_level, &source, name, &args);
     assert_eq!(run.outcome, hp48::Outcome::NoMemory);
 
-    // Hits the wall, starts again, turns, pauses, and ends.
     let ms = |ms| ms * (hp48::CYCLES_PER_SECOND / 1000);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = root.join("examples/planet/src/main.rs");
+    // The README shows this program.
+    let [readme, code] = [&root.join("README.md"), &source].map(|path| {
+        let text = std::fs::read_to_string(path).unwrap();
+        text.replace("\r\n", "\n")
+    });
+    assert!(readme.contains(&format!("```rust\n{code}```\n")));
+    let events = [(ms(15_000), Press(25))];
+    let mut look = |_: &_| ();
+    let name = "planet";
+    let run = run_interactive(libs, opt_level, &source, name, &[], &[], &events, &mut look);
+    assert_eq!(run.outcome, output("Goodbye!\n".into()));
+
+    // Hits the wall, starts again, turns, pauses, and ends.
     #[rustfmt::skip]
     let keys = [(1000, 25), (8000, 25), (9000, 11), (9500, 25), (11000, 25), (11400, hp48::ON)];
     let events = keys.map(|(time, key)| [(ms(time), Press(key)), (ms(time + 50), Release(key))]);
