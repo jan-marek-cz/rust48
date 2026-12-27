@@ -295,6 +295,19 @@ results in the simulator and, on 2026-12-27, in Emu48 for Android with a real RO
 - `keys::Repeat`: repeats a key after 0.3 s. The system notices up to 1/16 s late that
   a key is up, so without this delay a short press moved the cursor in
   `examples/draw` by several pixels.
+- `keys::wait` stops the processor with `SHUTDN` until an interrupt. The system's
+  interrupt handler still does all the work. A key that arrives between the look at the
+  queue and `SHUTDN` is not lost: the handler schedules an interrupt every 1/16 s
+  while a key is down. `Repeat` and `time::pause` do not sleep.
+- `hp48_rt::stack`: arguments and results on the calculator's stack, real numbers and
+  strings. Programs that use it get a different loader and exit. RPL's `DEPTH` runs
+  before the program. Objects are only taken off the stack at the end, and not after a
+  panic. Results wait in the output buffer as complete objects, and the exit code
+  copies each into memory of its own. That needs the large string to stay where it is,
+  so the loader first checks that there is so much memory that no garbage collection
+  can happen. Without output, these programs leave no empty string.
+- `hp48_rt::Real` holds the calculator's real numbers: 12 decimal digits. It converts
+  to and from integers with a power of 10, and prints. It has no arithmetic.
 - The simulator has a keyboard, a display and a clock for tests. `examples/draw`,
   which uses all three, also works in Emu48 with a real ROM.
 

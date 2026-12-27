@@ -10,14 +10,22 @@ pub const MAKE_N: u32 = 0x05B7D;
 pub const SHRINK: u32 = 0x16671;
 pub const GP_PUSH_A: u32 = 0x54266;
 pub const GET_TIME: u32 = 0x0130E;
+pub const GETPTR: u32 = 0x067D2;
+pub const POP_NUMBER: u32 = 0x06641;
+pub const GETTEMP: u32 = 0x039BE;
+pub const GPMEMERR: u32 = 0x065AA;
 
 /// Objects start with the address of their prolog.
 pub const DOCOL: u32 = 0x02D9D;
 pub const DOCODE: u32 = 0x02DCC;
 pub const DOCSTR: u32 = 0x02A2C;
+pub const DOBINT: u32 = 0x02911;
+pub const DOREAL: u32 = 0x02933;
 pub const SEMI: u32 = 0x0312B;
 /// The RPL command that collects garbage.
 pub const GARBAGE: u32 = 0x05F42;
+/// Puts the number of objects on the stack there, as a DOBINT.
+pub const DEPTH: u32 = 0x0314C;
 
 // More RPL commands, for programs that use the display or keys.
 /// Runs the next object. If that fails, the one after `ERRTRAP` runs.
@@ -52,6 +60,12 @@ pub const IRAM: u32 = 0x0011F - 4;
 pub const HEADER: &[u8; 8] = b"HPHP48-A";
 
 const LOADER: &str = include_str!("hp48/loader.s");
+/// The end of the loader, and what programs that use the stack have instead. They
+/// also have more at its start and in the middle.
+const EXIT: &str = include_str!("hp48/exit.s");
+const STACK_EXIT: &str = include_str!("hp48/stack_exit.s");
+const STACK_ENTER: &str = include_str!("hp48/stack_enter.s");
+const STACK_NOTE: &str = include_str!("hp48/stack_note.s");
 const RUNTIME: &str = include_str!("hp48/runtime.s");
 
 /// How much memory a program gets, in bytes.
@@ -72,7 +86,8 @@ impl Default for Memory {
 }
 
 /// Links a program with a function `main`, and returns an RPL program that runs
-/// it, one nibble per element. That leaves the output on the stack as a string.
+/// it, one nibble per element. That leaves the output on the stack as a string. If
+/// the program uses the stack itself, there is only a string if it is not empty.
 pub fn object(sources: &[&str], memory: Memory) -> Result<Vec<u8>, String> {
     let runtime = replace(
         RUNTIME,
@@ -98,7 +113,25 @@ pub fn object(sources: &[&str], memory: Memory) -> Result<Vec<u8>, String> {
 
     let output = image.len() as u32;
     let end = output + 2 * (memory.output + memory.stack).next_multiple_of(4);
+    let stack = program.symbols.get("__hp48_stack").copied();
+    // The large string, and room for all results: these come from the output buffer.
+    // There they take at least 4 bytes and what they contain, and in memory less than
+    // 1.5 times as much. The rest is for what the system adds.
+    let room = end + 15 + 3 * memory.output + 100;
     let replacements = [
+        ("{POP#}", POP_NUMBER),
+        ("{GPMEMERR}", GPMEMERR),
+        ("{GETPTR}", GETPTR),
+        ("{GETTEMP}", GETTEMP),
+        ("{DOCSTR}", DOCSTR),
+        // The system counts in pointers.
+        ("{room}", room.div_ceil(5)),
+        ("{stack_state}", stack.unwrap_or(0)),
+        // The distance can be negative.
+        (
+            "{from_state}",
+            stack.unwrap_or(0).wrapping_sub(state) & 0xF_FFFF,
+        ),
         ("{SAVPTR}", SAVPTR),
         ("{MAKE$N}", MAKE_N),
         ("{Shrink$}", SHRINK),
@@ -112,7 +145,15 @@ pub fn object(sources: &[&str], memory: Memory) -> Result<Vec<u8>, String> {
         ("{stack}", end - 8),
         ("{start}", program.symbols["__hp48_start"]),
     ];
-    let loader = replace(LOADER, &replacements);
+    let [enter, note, exit] = match stack {
+        Some(_) => [STACK_ENTER, STACK_NOTE, STACK_EXIT],
+        None => ["", "", EXIT],
+    };
+    let loader = LOADER
+        .replace("{enter stack}", enter)
+        .replace("{note stack}", note)
+        .replace("{exit}", exit);
+    let loader = replace(&loader, &replacements);
     let mut code = link(&[&loader], &["loader"], 0)?.nibbles;
     code.extend(image);
     for bytes in [false, true] {
@@ -132,6 +173,9 @@ pub fn object(sources: &[&str], memory: Memory) -> Result<Vec<u8>, String> {
     }
     // Makes room, and keeps MAKE$N from moving this program while it runs.
     before.push(GARBAGE);
+    if stack.is_some() {
+        before.push(DEPTH);
+    }
 
     let mut object = Vec::new();
     let mut add = |values: &[u32]| values.iter().for_each(|v| push(&mut object, *v));

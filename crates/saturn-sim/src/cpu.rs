@@ -35,6 +35,8 @@ pub struct Cpu {
     pub st: u16,
     /// Hardware status bits: 1 XM, 2 SB, 4 SR, 8 MP.
     pub hst: u8,
+    /// The output register, which is connected to the keyboard.
+    pub out: u16,
     pub rstk: ReturnStack,
     pub mem: Memory,
     pub cycles: u64,
@@ -287,6 +289,7 @@ impl Cpu {
             }
             Inst::ClearHst(mask) => self.hst &= !mask,
             Inst::SetHex => {}
+            Inst::OutC => self.out = self.regs[Reg::C as usize] as u16 & 0xFFF,
             _ => return Err(Trap::Unimplemented(inst)),
         }
         self.pc &= ADDR_MASK;

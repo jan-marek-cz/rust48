@@ -62,6 +62,20 @@ way, there. Expected results:
 | `exit` | `exit works` |
 | `nomem` | no text, but the error "Insufficient Memory" (needs a calculator with at most 128 KB) |
 
+`examples/stack` takes arguments from the calculator's stack:
+
+| File | Before | After |
+|---|---|---|
+| `prime` | `1000` | `1009`, the next prime |
+| `reverse` | `"Saturn"` | `"nrutaS"` |
+
+With a wrong argument, that stays on the stack below the message. In the simulator,
+`--push` puts something on the stack:
+
+```sh
+../../target/debug/saturn-sim target/saturn-hp48-none/debug/prime --push 1000
+```
+
 `examples/draw` uses the screen and the keys: draw with the arrow keys, ENTER raises
 and lowers the pen, DEL clears, ON quits. For the simulator, add numbers of keys to
 press, counted from the top left. It prints the display at the end:

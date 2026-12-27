@@ -7,8 +7,9 @@
 
 use saturn_asm::hp48::{
     ADDR_ADISP, ADDR_ATTNFLG, ADDR_KEYBUFFER, ADDR_KEYSTATE, ATTNFLGCLR, CLR_DA1_IS_STAT,
-    CLR_DAS_OK, DOCODE, DOCOL, DOCSTR, ERRJMP, ERRSET, ERRTRAP, FLUSHKEYS, GARBAGE, GET_TIME,
-    GP_PUSH_A, HEADER, IRAM, MAKE_N, RECLAIMDISP, SAVPTR, SEMI, SHRINK, TURNMENUOFF,
+    CLR_DAS_OK, DEPTH, DOBINT, DOCODE, DOCOL, DOCSTR, DOREAL, ERRJMP, ERRSET, ERRTRAP, FLUSHKEYS,
+    GARBAGE, GET_TIME, GETPTR, GETTEMP, GP_PUSH_A, GPMEMERR, HEADER, IRAM, MAKE_N, POP_NUMBER,
+    RECLAIMDISP, SAVPTR, SEMI, SHRINK, TURNMENUOFF,
 };
 use saturn_asm::{Ptr, Reg};
 
@@ -17,15 +18,29 @@ use crate::{Cpu, Trap};
 /// How a program ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// It left this string on the stack.
+    /// It left this string on the stack. This is also empty if it left none.
     Output(String),
     /// "Insufficient Memory". The stack is as before.
     NoMemory,
 }
 
+/// Something on the calculator's stack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Object {
+    /// The lowest nibble is the first one in memory.
+    Real(u64),
+    Text(Vec<u8>),
+    /// Of any other type, with the address of its prolog.
+    Other(u32),
+}
+
 pub struct Run {
     pub outcome: Outcome,
+    /// What is on the calculator's stack at the end. Level 1 is the last.
+    pub stack: Vec<Object>,
     pub cycles: u64,
+    /// How many of these the processor was asleep.
+    pub asleep: u64,
     /// The most levels of the hardware return stack in use.
     pub return_levels: usize,
 }
@@ -98,15 +113,17 @@ pub enum Event {
 ///
 /// If it breaks a rule of the calculator.
 pub fn run(object: &[u8], address: u32, limit: u64) -> Result<Run, Trap> {
-    run_with_keys(object, address, limit, &[], &mut |_| ())
+    run_with(object, address, limit, &[], &[], &mut |_| ())
 }
 
-/// The same with events at the given cycles, in ascending order. Before each of
-/// them, and at the end, `look` gets the display: 64 rows of 131 pixels.
-pub fn run_with_keys(
+/// The same with objects on the stack, level 1 last, and with events at the given
+/// cycles, in ascending order. Before each of them, and at the end, `look` gets the
+/// display: 64 rows of 131 pixels.
+pub fn run_with(
     object: &[u8],
     address: u32,
     limit: u64,
+    stack: &[Object],
     events: &[(u64, Event)],
     look: &mut dyn FnMut(&Display),
 ) -> Result<Run, Trap> {
@@ -116,7 +133,14 @@ pub fn run_with_keys(
         cpu.mem.set_nibble(at, *nibble);
     }
     // An odd address, because the calculator does not align objects either.
-    let temporary = (address + object.len() as u32 + 0x100) | 1;
+    let mut temporary = (address + object.len() as u32 + 0x100) | 1;
+    let mut top = DATA_STACK;
+    for object in stack {
+        top -= 5;
+        cpu.mem.write(top, 5, temporary.into());
+        temporary = store(&mut cpu, temporary, object) + 6;
+    }
+    let before: Vec<u8> = (address..temporary).map(|at| cpu.mem.nibble(at)).collect();
     let return_stack = temporary + RETURN_STACK_SIZE;
     let pointers = [
         (ADDR_ADISP, ADISP),
@@ -132,12 +156,15 @@ pub fn run_with_keys(
     let mut machine = Machine {
         cpu,
         rom: Rom {
-            saved: None,
+            state: [0, top, return_stack, free(top, return_stack)],
+            saved: false,
             temporary,
             string: None,
+            canary: None,
+            output: None,
         },
-        state: [0, DATA_STACK, return_stack, (DATA_STACK - return_stack) / 5],
         limit,
+        asleep: 0,
         return_levels: 0,
         finished: false,
         events,
@@ -159,21 +186,30 @@ pub fn run_with_keys(
     assert!(machine.keys_flushed, "RPL would execute the keys");
     assert_ne!(machine.display, DisplayState::Changed);
     let cpu = &machine.cpu;
-    for (at, nibble) in (address..).zip(object) {
-        assert_eq!(
-            cpu.mem.nibble(at),
-            *nibble,
-            "the program changed its object"
-        );
+    for (at, nibble) in (address..).zip(&before) {
+        let what = "the program changed an object that existed before";
+        assert_eq!(cpu.mem.nibble(at), *nibble, "{what}");
     }
-    let outcome = if result.is_some() {
-        Outcome::Output(machine.output())
-    } else {
+    let end = machine.rom.state[1];
+    let addresses = (end..DATA_STACK).step_by(5).rev();
+    let left: Vec<_> = addresses.map(|at| load(cpu, machine.read(at))).collect();
+    let outcome = if result.is_none() {
+        assert_eq!(left, stack, "after an error");
         Outcome::NoMemory
+    } else if let Some(string) = machine.rom.output {
+        assert_eq!(machine.read(end), string);
+        let Some(Object::Text(text)) = left.last() else {
+            panic!("the output is not a string");
+        };
+        Outcome::Output(String::from_utf8_lossy(text).into_owned())
+    } else {
+        Outcome::Output(String::new())
     };
     Ok(Run {
         outcome,
+        stack: left,
         cycles: machine.cpu.cycles,
+        asleep: machine.asleep,
         return_levels: machine.return_levels,
     })
 }
@@ -192,9 +228,8 @@ enum DisplayState {
 struct Machine<'a> {
     cpu: Cpu,
     rom: Rom,
-    /// Of RPL, between objects: next object (unused), stack, return stack, free.
-    state: [u32; 4],
     limit: u64,
+    asleep: u64,
     return_levels: usize,
     /// Whether the code object has run.
     finished: bool,
@@ -254,6 +289,14 @@ impl Machine<'_> {
             }
             ERRJMP => return Ok(None),
             GARBAGE => {}
+            DEPTH => {
+                let [_, top, ..] = self.rom.state;
+                let depth = (DATA_STACK - top) / 5;
+                let number = self.rom.allocate(&mut self.cpu, 10);
+                self.cpu.mem.write(number, 5, DOBINT.into());
+                self.cpu.mem.write(number + 5, 5, depth.into());
+                self.rom.push(&mut self.cpu, number);
+            }
             FLUSHKEYS => {
                 self.cpu.mem.write(KEYBUFFER, 2, 0x33);
                 self.keys_flushed = self.read(ATTNFLG) == 0;
@@ -343,8 +386,8 @@ impl Machine<'_> {
         // The length counts itself.
         let next = at + 5 + self.read(at + 5);
         assert!(!self.finished);
-        self.state[0] = next;
-        let state = self.state;
+        self.rom.state[0] = next;
+        let state = self.rom.state;
         let cpu = &mut self.cpu;
         cpu.regs = [GARBAGE_WORD; 4];
         cpu.scratch = [GARBAGE_WORD; 5];
@@ -378,15 +421,23 @@ impl Machine<'_> {
                 return Err(Trap::CycleLimit);
             }
             let cpu = &mut self.cpu;
+            // SHUTDN
+            if cpu.pc >= RAM && cpu.mem.read(cpu.pc, 3) == 0x708 {
+                assert_eq!(cpu.out & 0x1FF, 0x1FF, "some keys would not wake it");
+                let end = self.events.first().map_or(self.limit, |event| event.0);
+                self.asleep += end.saturating_sub(cpu.cycles);
+                cpu.cycles = cpu.cycles.max(end);
+                cpu.pc += 3;
+                continue;
+            }
             let levels = cpu.rstk.depth();
             if cpu.pc >= RAM {
                 self.return_levels = self.return_levels.max(levels);
                 cpu.step()?;
                 continue;
             }
-            if !self.rom.call(cpu, state) {
+            if !self.rom.call(cpu) {
                 // An error drops everything that is running.
-                assert_eq!(cpu.mem.read(DATA_STACK - 5, 5), 0);
                 return Ok(None);
             }
         }
@@ -400,109 +451,217 @@ impl Machine<'_> {
             assert_eq!(self.cpu.mem.read(PIXELS - 5, 5), 131, "before the display");
         }
 
-        let cpu = &self.cpu;
-        let (string, length) = self.rom.string.expect("the program must leave a string");
-        assert_eq!(cpu.ptr(Ptr::D0), next + 5);
-        assert_eq!(cpu.ptr(Ptr::D1), DATA_STACK - 5);
-        assert_eq!(cpu.mem.read(DATA_STACK - 5, 5), string.into());
-        assert_eq!(get(cpu, Reg::B), state[2] + length + 16);
-        assert_eq!(
-            get(cpu, Reg::D),
-            (DATA_STACK - state[2] - length - 16) / 5 - 1
-        );
-        assert_eq!(cpu.p, 0);
+        self.rom.check_canary(&self.cpu);
+        self.rom.state[0] += 5;
+        self.rom.check_registers(&self.cpu);
+        assert_eq!(self.cpu.p, 0);
         Ok(Some(next))
     }
+}
 
-    /// The text in the string that the program left.
-    fn output(&self) -> String {
-        let (string, length) = self.rom.string.expect("the program must leave a string");
-        assert!(length.is_multiple_of(2));
-        let byte = |i| self.cpu.mem.read(string + 10 + 2 * i, 2) as u8;
-        let bytes: Vec<u8> = (0..length / 2).map(byte).collect();
-        String::from_utf8_lossy(&bytes).into_owned()
+/// How many pointers fit between the stacks.
+fn free(top: u32, return_stack: u32) -> u32 {
+    (top - return_stack) / 5
+}
+
+/// Writes an object, and returns the address after it.
+fn store(cpu: &mut Cpu, at: u32, object: &Object) -> u32 {
+    let mem = &mut cpu.mem;
+    match object {
+        Object::Real(value) => {
+            mem.write(at, 5, DOREAL.into());
+            mem.write(at + 5, 16, *value);
+            at + 21
+        }
+        Object::Text(text) => {
+            mem.write(at, 5, DOCSTR.into());
+            mem.write(at + 5, 5, 2 * text.len() as u64 + 5);
+            for (at, byte) in (at + 10..).step_by(2).zip(text) {
+                mem.write(at, 2, u64::from(*byte));
+            }
+            at + 10 + 2 * text.len() as u32
+        }
+        Object::Other(prolog) => {
+            mem.write(at, 5, u64::from(*prolog));
+            at + 10
+        }
+    }
+}
+
+fn load(cpu: &Cpu, at: u32) -> Object {
+    let mem = &cpu.mem;
+    match mem.read(at, 5) as u32 {
+        DOREAL => Object::Real(mem.read(at + 5, 16)),
+        DOCSTR => {
+            let length = mem.read(at + 5, 5) as u32 - 5;
+            assert!(length.is_multiple_of(2));
+            let bytes = (at + 10..).step_by(2).take(length as usize / 2);
+            Object::Text(bytes.map(|at| mem.read(at, 2) as u8).collect())
+        }
+        prolog => Object::Other(prolog),
     }
 }
 
 struct Rom {
-    /// The state of RPL while it is not in the registers.
-    saved: Option<[u32; 4]>,
+    /// Of RPL: next object, stack, return stack, free.
+    state: [u32; 4],
+    /// Whether that is in memory.
+    saved: bool,
     /// The end of the temporary objects.
     temporary: u32,
-    /// The last of these, and the length of its body.
+    /// The string that MAKE$N made, and the length of its body.
     string: Option<(u32, u32)>,
+    /// Garbage after it, which the program must not change.
+    canary: Option<u32>,
+    /// The string on level 1, if the program put one there.
+    output: Option<u32>,
 }
 
 impl Rom {
+    /// Makes room for an object. The system adds 6 nibbles.
+    fn allocate(&mut self, cpu: &mut Cpu, size: u32) -> u32 {
+        let start = self.temporary;
+        for at in start..start + size + 6 + CANARY {
+            cpu.mem.set_nibble(at, garbage(at));
+        }
+        self.temporary += size + 6;
+        self.state[2] += size + 6;
+        self.count_free();
+        start
+    }
+
+    fn count_free(&mut self) {
+        self.state[3] = free(self.state[1], self.state[2]);
+    }
+
+    fn push(&mut self, cpu: &mut Cpu, object: u32) {
+        self.state[1] -= 5;
+        self.count_free();
+        cpu.mem.write(self.state[1], 5, object.into());
+    }
+
+    fn check_canary(&mut self, cpu: &Cpu) {
+        if let Some(start) = self.canary.take() {
+            for at in start..start + CANARY {
+                let what = "the program wrote after its memory";
+                assert_eq!(cpu.mem.nibble(at), garbage(at), "{what}");
+            }
+        }
+    }
+
+    fn load_registers(&self, cpu: &mut Cpu) {
+        cpu.ptrs = [self.state[0], self.state[1]];
+        set(cpu, Reg::B, self.state[2]);
+        set(cpu, Reg::D, self.state[3]);
+    }
+
+    fn check_registers(&self, cpu: &Cpu) {
+        let registers = [
+            cpu.ptr(Ptr::D0),
+            cpu.ptr(Ptr::D1),
+            get(cpu, Reg::B),
+            get(cpu, Reg::D),
+        ];
+        assert_eq!(registers, self.state, "the state of RPL is wrong");
+    }
+
     /// Imitates the routine at the program counter. Returns false for an error.
-    fn call(&mut self, cpu: &mut Cpu, initial: [u32; 4]) -> bool {
+    fn call(&mut self, cpu: &mut Cpu) -> bool {
         assert_eq!(cpu.p, 0, "ROM routines expect P = 0");
         let all = [Reg::A, Reg::B, Reg::C, Reg::D];
         match cpu.pc {
             SAVPTR => {
-                let state = [
-                    cpu.ptr(Ptr::D0),
-                    cpu.ptr(Ptr::D1),
-                    get(cpu, Reg::B),
-                    get(cpu, Reg::D),
-                ];
-                assert_eq!(state, initial, "the state of RPL was lost");
-                self.saved = Some(state);
+                // The program may drop objects.
+                let top = cpu.ptr(Ptr::D1);
+                assert!((self.state[1]..=DATA_STACK).contains(&top));
+                assert!((top - self.state[1]).is_multiple_of(5));
+                let dropped = (top - self.state[1]) / 5;
+                self.state[1] = top;
+                // Rounding must not matter.
+                self.state[3] += dropped;
+                self.check_registers(cpu);
+                self.saved = true;
                 spoil(cpu, &[Reg::C, Reg::D], &[Ptr::D0]);
             }
+            GETPTR => {
+                assert!(self.saved, "SAVPTR comes first");
+                spoil(cpu, &[Reg::C], &[]);
+                self.load_registers(cpu);
+            }
+            POP_NUMBER => {
+                self.check_registers(cpu);
+                let number = cpu.mem.read(self.state[1], 5) as u32;
+                assert_eq!(cpu.mem.read(number, 5), DOBINT.into());
+                let number = cpu.mem.read(number + 5, 5) as u32;
+                self.state[1] += 5;
+                self.state[3] += 1;
+                spoil(cpu, &[Reg::C], &[]);
+                self.load_registers(cpu);
+                set(cpu, Reg::A, number);
+            }
+            GPMEMERR => {
+                assert!(self.saved, "SAVPTR comes first");
+                return false;
+            }
+            GETTEMP => {
+                assert!(self.saved, "SAVPTR comes first");
+                // Only the loader calls this, at the end. If the program called `exit`
+                // from a function, nobody needs what is on the return stack below.
+                let back = cpu.rstk.pop();
+                cpu.rstk = Default::default();
+                cpu.rstk.push(back);
+                self.check_canary(cpu);
+                let size = get(cpu, Reg::C);
+                let left = 5 * self.state[3];
+                assert!(size + 11 <= left, "garbage collection moves the program");
+                let object = self.allocate(cpu, size);
+                spoil(cpu, &all, &[Ptr::D1]);
+                cpu.ptrs[Ptr::D0 as usize] = object;
+            }
             MAKE_N => {
-                let saved = self.saved.as_mut().expect("SAVPTR comes first");
+                assert!(self.saved, "SAVPTR comes first");
                 let length = get(cpu, Reg::C);
                 // The prolog, the length, and what the system adds.
                 let size = length + 16;
                 // It must also be possible to push the address.
-                if size + 5 > DATA_STACK - saved[2] {
+                if size + 5 > self.state[1] - self.state[2] {
                     return false;
                 }
-                let string = self.temporary;
-                // Some more, which belongs to others.
-                for at in string..string + size + CANARY {
-                    cpu.mem.set_nibble(at, garbage(at));
-                }
+                let string = self.allocate(cpu, size - 6);
                 cpu.mem.write(string, 5, DOCSTR.into());
                 cpu.mem.write(string + 5, 5, u64::from(length) + 5);
-                self.temporary += size;
                 self.string = Some((string, length));
-                saved[2] += size;
-                saved[3] = (DATA_STACK - saved[2]) / 5;
+                self.canary = Some(string + 10 + length);
                 spoil(cpu, &all, &[Ptr::D1]);
                 cpu.scratch[0] = GARBAGE_WORD & !0xF_FFFF | u64::from(string);
                 cpu.ptrs[Ptr::D0 as usize] = string + 10;
                 cpu.p = 7;
             }
             SHRINK => {
-                let saved = self.saved.as_mut().expect("SAVPTR comes first");
+                assert!(self.saved, "SAVPTR comes first");
+                self.check_canary(cpu);
                 let (string, length) = self.string.as_mut().expect("there is no string");
                 assert_eq!(cpu.scratch[0] as u32 & 0xF_FFFF, *string);
                 let tail = cpu.ptr(Ptr::D0);
                 let old = *string + 10 + *length;
-                for at in old..old + CANARY {
-                    let nibble = cpu.mem.nibble(at);
-                    assert_eq!(nibble, garbage(at), "the program wrote after its memory");
-                }
                 assert!((*string + 10..=old).contains(&tail));
                 // Others use the memory from now on.
                 (tail..old).for_each(|at| cpu.mem.set_nibble(at, 0xA));
                 let less = old - tail;
                 *length -= less;
                 cpu.mem.write(*string + 5, 5, u64::from(*length) + 5);
-                saved[2] -= less;
-                saved[3] = (DATA_STACK - saved[2]) / 5;
+                self.state[2] -= less;
+                self.count_free();
                 spoil(cpu, &all, &[Ptr::D0, Ptr::D1]);
             }
             GP_PUSH_A => {
-                let state = self.saved.take().expect("SAVPTR comes first");
+                assert!(self.saved, "SAVPTR comes first");
                 let object = get(cpu, Reg::A);
                 spoil(cpu, &all, &[]);
-                cpu.ptrs = [state[0], state[1] - 5];
-                cpu.mem.write(state[1] - 5, 5, object.into());
-                set(cpu, Reg::B, state[2]);
-                set(cpu, Reg::D, state[3] - 1);
+                self.push(cpu, object);
+                let is_text = matches!(load(cpu, object), Object::Text(_));
+                self.output = is_text.then_some(object);
+                self.load_registers(cpu);
             }
             GET_TIME => {
                 // It needs three more, and then interrupts need their share.

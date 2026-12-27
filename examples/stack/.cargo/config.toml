@@ -1,0 +1,8 @@
+[build]
+target = "../../crates/rustc_codegen_saturn/targets/saturn-hp48-none.json"
+
+[unstable]
+build-std = ["core"]
+# Makes `core` smaller, but number formatting slower.
+build-std-features = ["optimize_for_size"]
+json-target-spec = true

@@ -38,6 +38,17 @@
  BSS 8
  BSS 8
  BSS 8
+ BSS 8
+*
+* The same for programs that use the calculator's stack. The loader sets the first
+* two.
+.global __hp48_stack
+ .align 4
+ BSS 8
+ BSS 8
+ BSS 8
+ BSS 8
+ BSS 8
 *
 * The functions below are for `hp48-rt`. At a call D1 points at the return address,
 * the result goes above that, and the arguments are below. Names in braces are
@@ -138,6 +149,29 @@ shown:
 nokey:
  C=R0
  D1=C
+ D1=D1- 8
+ RTN
+*
+* fn __hp48_sleep()
+* Stops the processor until an interrupt, for example because of a key. If one comes
+* just before this, that is no problem: while a key is down, there are 16 per second.
+* Without a voltage on the rows of the keyboard, nothing could wake the processor.
+.global __hp48_sleep
+ LC(3) #1FF
+ OUT=C
+ SHUTDN
+ RTN
+*
+* fn __hp48_peek(address: u32) -> u64
+* Reads 16 nibbles. This is the address of a nibble, not of a byte: objects can start
+* anywhere.
+.global __hp48_peek
+ D1=D1- 8
+ A=DAT1 A
+ D1=D1+ 16
+ D0=A
+ A=DAT0 W
+ DAT1=A W
  D1=D1- 8
  RTN
 *

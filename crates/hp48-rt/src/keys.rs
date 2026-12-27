@@ -76,6 +76,7 @@ unsafe extern "C" {
     safe fn __hp48_key() -> u32;
     safe fn __hp48_held() -> u64;
     safe fn __hp48_cancelled() -> u32;
+    safe fn __hp48_sleep();
 }
 
 /// The next key that was pressed, if any. ON jumps the queue.
@@ -89,12 +90,15 @@ pub fn next() -> Option<Press> {
     press(__hp48_key() as u8)
 }
 
-/// Waits until a key is pressed. This does not save power.
+/// Waits until a key is pressed. The processor sleeps in the meantime, which saves
+/// power. The calculator does not turn itself off, though.
 pub fn wait() -> Press {
     loop {
         if let Some(press) = next() {
             return press;
         }
+        // Any interrupt ends this, not only one for a key.
+        __hp48_sleep();
     }
 }
 

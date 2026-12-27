@@ -500,16 +500,19 @@ fn run_program(
     name: &str,
     args: &[&str],
 ) -> hp48::Run {
-    run_interactive(libs, opt_level, source, name, args, &[], &mut |_| ())
+    run_interactive(libs, opt_level, source, name, args, &[], &[], &mut |_| ())
 }
 
-/// The same with keys, and a function that looks at the display.
+/// The same with objects on the calculator's stack, keys, and a function that looks at
+/// the display.
+#[allow(clippy::too_many_arguments)]
 fn run_interactive(
     libs: &Path,
     opt_level: &str,
     source: &Path,
     name: &str,
     args: &[&str],
+    stack: &[hp48::Object],
     events: &[(u64, hp48::Event)],
     look: &mut dyn FnMut(&hp48::Display),
 ) -> hp48::Run {
@@ -527,7 +530,7 @@ fn run_interactive(
         .arg(source));
     let file = std::fs::read(out).unwrap();
     let object = hp48::object(&file).unwrap();
-    let run = hp48::run_with_keys(&object, 0x81001, 100_000_000, events, look).unwrap();
+    let run = hp48::run_with(&object, 0x81001, 100_000_000, stack, events, look).unwrap();
     println!("{name}: {} bytes, {} cycles", file.len(), run.cycles);
     assert!(
         run.return_levels <= hp48::MAX_RETURN_LEVELS,
@@ -548,6 +551,7 @@ fn programs_for_the_calculator() {
             scope.spawn(move || {
                 run(rustc(libs)
                     .args(["--crate-name=hp48_rt", &format!("-Copt-level={opt_level}")])
+                    .arg("-Coverflow-checks=on")
                     .arg(root.join("crates/hp48-rt/src/lib.rs")));
                 let hello = run_program(libs, opt_level, hello, &format!("{kind}-hello"), &[]);
                 let text = "Hello from Rust!\nPrimes: 2 3 5 7 11 13 17 19 23 29";
@@ -595,6 +599,7 @@ fn programs_for_the_calculator() {
                 };
                 // Too big for the calculator's memory if hardly optimised.
                 if kind == "optimised" {
+                    scope.spawn(move || arguments(root, libs, opt_level));
                     interactive(libs, opt_level);
                     let text = "Run 1, 16 checks\nAll OK";
                     assert_eq!(check("math", &[]), output(text));
@@ -729,7 +734,20 @@ fn interactive(libs: &Path, opt_level: &str) {
         let mut last = None;
         let mut look = |display: &_| last = Some(*display);
         let source = fixture("interactive");
-        let run = run_interactive(libs, opt_level, &source, &name, &args, events, &mut look);
+        let run = run_interactive(
+            libs,
+            opt_level,
+            &source,
+            &name,
+            &args,
+            &[],
+            events,
+            &mut look,
+        );
+        // Most of the time, there is nothing to do.
+        if case == "keys" {
+            assert!(run.asleep > run.cycles / 2, "{}", run.asleep);
+        }
         (run.outcome, last)
     };
     let output = |text: String| hp48::Outcome::Output(text);
@@ -809,6 +827,155 @@ fn interactive(libs: &Path, opt_level: &str) {
     let expected = ["On"].iter().chain(&KEYS[..15]);
     let expected = expected.map(|name| format!("{name}\n")).collect();
     assert_eq!(start("queue", &events).0, output(expected));
+}
+
+/// Real numbers for the calculator, which are the same here.
+#[path = "../../hp48-rt/src/real.rs"]
+mod real;
+
+use real::Real;
+
+#[test]
+fn real_numbers() {
+    let bits = |mantissa, exponent| Real::new(mantissa, exponent).map(Real::to_bits);
+    // From the description of the format.
+    assert_eq!(bits(0, 5), Some(0));
+    assert_eq!(bits(1, 0), Some(0x0100_0000_0000_0000));
+    assert_eq!(bits(-15, -1), Some(0x9150_0000_0000_0000));
+    assert_eq!(bits(5, -1), Some(0x0500_0000_0000_0999));
+    assert_eq!(bits(42, 1), Some(0x0420_0000_0000_0002));
+    // Rounding, and the limits.
+    assert_eq!(bits(1_234_567_890_125, 0), Some(0x0123_4567_8901_3012));
+    assert_eq!(bits(1_234_567_890_124_999, 0), Some(0x0123_4567_8901_2015));
+    assert_eq!(bits(999_999_999_999_500, 0), Some(0x0100_0000_0000_0015));
+    assert_eq!(bits(1, 499), Some(0x0100_0000_0000_0499));
+    assert_eq!(bits(1, 500), None);
+    assert_eq!(bits(9_999_999_999_999, 487), None);
+    assert_eq!(bits(1, -499), Some(0x0100_0000_0000_0501));
+    assert_eq!(bits(9, -500), Some(0));
+    assert_eq!(bits(1, i32::MAX), None);
+    assert_eq!(bits(i64::MIN, i32::MIN), Some(0));
+
+    let text = |mantissa, exponent| Real::new(mantissa, exponent).unwrap().to_string();
+    assert_eq!(text(0, 0), "0");
+    assert_eq!(text(-120, 0), "-120");
+    assert_eq!(text(999_999_999_999, 0), "999999999999");
+    assert_eq!(text(15, 11), "1.5E12");
+    assert_eq!(text(1, 200), "1E200");
+    assert_eq!(text(5, -2), "0.05");
+    assert_eq!(text(-314_159, -5), "-3.14159");
+    assert_eq!(text(1, -12), "0.000000000001");
+    assert_eq!(text(12, -13), "1.2E-12");
+
+    // Every number with up to three digits, and what is near it.
+    for mantissa in (-999..1000).chain([i64::MIN, i64::MAX, 123_456_789_012]) {
+        for exponent in -30..30 {
+            let real = Real::new(mantissa, exponent).unwrap();
+            assert_eq!(Real::new(real.mantissa(), real.exponent()), Some(real));
+            let exact = |m: i64, e: i32| format!("{m}e{e}").parse::<f64>().unwrap();
+            let (value, expected) = (real.to_string(), exact(mantissa, exponent));
+            let error = (value.parse::<f64>().unwrap() - expected).abs();
+            assert!(error <= expected.abs() * 5.1e-12, "{value} {expected}");
+            assert_eq!(real.is_negative(), mantissa < 0);
+            assert_eq!(Real::from_bits(real.to_bits()), real);
+            let small = mantissa.unsigned_abs() < 1000;
+            let whole = small.then(|| 10_i64.checked_pow(exponent.unsigned_abs()));
+            if let Some(power) = whole {
+                let expected = match power {
+                    Some(power) if exponent >= 0 => mantissa.checked_mul(power),
+                    Some(power) => (mantissa % power == 0).then_some(mantissa / power),
+                    None => (mantissa == 0).then_some(0),
+                };
+                assert_eq!(real.to_int(), expected, "{mantissa}e{exponent}");
+            }
+        }
+    }
+    assert_eq!(Real::from(i32::MIN).to_int(), Some(i32::MIN.into()));
+    assert_eq!(Real::from(u32::MAX).to_int(), Some(u32::MAX.into()));
+}
+
+/// Programs that take arguments from the calculator's stack and leave results.
+fn arguments(root: &Path, libs: &Path, opt_level: &str) {
+    use hp48::Object::{Other, Real as Number, Text};
+    let run = |source: &Path, case: &str, args: &[&str], stack: &[_]| {
+        let cfg = format!("--cfg=case=\"{case}\"");
+        let args: Vec<_> = [cfg.as_str()].iter().chain(args).copied().collect();
+        let name = format!("stack-{case}");
+        run_interactive(
+            libs,
+            opt_level,
+            source,
+            &name,
+            &args,
+            stack,
+            &[],
+            &mut |_| (),
+        )
+    };
+    let text = |text: &str| Text(text.into());
+    let number = |mantissa, exponent| Number(Real::new(mantissa, exponent).unwrap().to_bits());
+    // The highest nibble of a prolog is part of the address, too.
+    let list = Other(0x02A74);
+
+    let source = &fixture("stack");
+    let (a, b) = (number(-314_159, -5), number(1, -499));
+    let stack = [a.clone(), text("abc"), list.clone(), text(""), b.clone()];
+    let left = run(source, "all", &[], &stack).stack;
+    let printed = "4 1E-499\n3 Ok(\"\")\n2 something else\n1 Ok(\"abc\")\n0 -3.14159\n";
+    assert_eq!(
+        left,
+        [b.clone(), text(""), text("abc"), a.clone(), text(printed)]
+    );
+    // Nothing to take, and nothing to leave.
+    assert_eq!(run(source, "all", &[], &[]).stack, []);
+
+    // Others keep what is not theirs.
+    let stack = [list.clone(), a.clone()];
+    let numbers = [2, 1, 0].map(|n| number(n, 0));
+    let expected: Vec<_> = [list.clone()].into_iter().chain(numbers).collect();
+    assert_eq!(run(source, "silent", &[], &stack).stack, expected);
+
+    let expected = |message: &str| [list.clone(), a.clone(), text(message)];
+    let left = run(source, "panic", &[], &stack).stack;
+    let Some(Text(message)) = left.last() else {
+        panic!("{left:?}");
+    };
+    let message = String::from_utf8_lossy(message);
+    assert!(message.ends_with("-3.14159 is wrong"), "{message}");
+    assert_eq!(left, expected(&message));
+
+    // Every number takes 15 bytes, and dots fill the rest.
+    for size in [89, 90, 91, 104] {
+        let output = format!("-Clink-arg=--output={size}");
+        let left = run(source, "full", &[&output], &stack).stack;
+        let mut expected = stack.to_vec();
+        expected.extend((0..size / 15).map(|i| number(i, 0)));
+        let rest = ".".repeat(size as usize % 15);
+        expected.extend((!rest.is_empty()).then(|| text(&rest)));
+        assert_eq!(left, expected, "{size}");
+    }
+
+    // An argument, but not enough memory: the stack stays as it is.
+    let much = "-Clink-arg=--stack=130000";
+    let nothing = run(source, "silent", &[much], &stack);
+    assert_eq!(nothing.outcome, hp48::Outcome::NoMemory);
+
+    let example = |name: &str| root.join(format!("examples/stack/src/bin/{name}.rs"));
+    for (from, to) in [(0, 2), (2, 3), (89, 97), (9_999, 10_007)] {
+        let left = run(&example("prime"), "prime", &[], &[number(from, 0)]).stack;
+        assert_eq!(left, [number(to, 0)]);
+    }
+    let left = run(&example("reverse"), "reverse", &[], &[text("Saturn")]).stack;
+    assert_eq!(left, [text("nrutaS")]);
+    let left = run(
+        &example("reverse"),
+        "reverse",
+        &[],
+        std::slice::from_ref(&a),
+    )
+    .stack;
+    assert_eq!(left.len(), 2);
+    assert_eq!(left[0], a);
 }
 
 fn picture(display: &hp48::Display) -> String {

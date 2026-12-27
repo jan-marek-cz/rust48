@@ -13,18 +13,23 @@
 //! ```
 //!
 //! What a program prints becomes a string on the calculator's stack when it ends,
-//! also after a panic. The code that starts and ends programs is part of the
+//! also after a panic. With `stack`, programs can take arguments from there and leave
+//! other results. The code that starts and ends programs is part of the
 //! linker, in `crates/saturn-asm/src/hp48`.
 #![no_std]
 // Empty for other targets, so that the workspace also builds for the host.
 #![cfg(target_arch = "saturn")]
 
 pub mod keys;
+mod real;
 pub mod screen;
+pub mod stack;
 pub mod time;
 
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
+
+pub use real::Real;
 
 /// Laid out like `__hp48_state` in `runtime.s`.
 #[repr(C)]
@@ -34,6 +39,8 @@ struct State {
     output: *mut u8,
     capacity: usize,
     length: usize,
+    /// Whether the program panicked.
+    failed: u32,
 }
 
 unsafe extern "C" {
@@ -44,6 +51,14 @@ unsafe extern "C" {
 /// Ends the program. What it printed so far is on the stack then.
 pub fn exit() -> ! {
     __hp48_exit()
+}
+
+/// The same after a panic. That leaves the program's arguments on the stack, see
+/// `stack`.
+fn fail() -> ! {
+    // SAFETY: as in `write_bytes`.
+    unsafe { __hp48_state.failed = 1 };
+    exit()
 }
 
 /// The text that the program leaves on the stack.
@@ -102,7 +117,7 @@ macro_rules! println {
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     print!("{info}");
-    exit()
+    fail()
 }
 
 /// Checks that the compiler inserts, for example of array indices, end here.
@@ -110,7 +125,7 @@ fn panic(info: &PanicInfo) -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn __hp48_panicked() -> ! {
     Output.write_bytes(b"panicked: overflow, bad index or similar");
-    exit()
+    fail()
 }
 
 /// Panics inside `core` end here. Those that blame the caller, like `unwrap`, do
@@ -118,5 +133,5 @@ extern "C" fn __hp48_panicked() -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn __hp48_panicked_in_core() -> ! {
     Output.write_bytes(b"panicked in core");
-    exit()
+    fail()
 }
