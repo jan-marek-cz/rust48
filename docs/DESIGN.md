@@ -192,6 +192,8 @@ calculator yet.
   ROM routines exist, but they do not say how much of the return stack these need, and
   the one that rounds can jump to the system's error handling. On average, an addition
   takes 970 cycles, a multiplication 2,280 and a division 3,120. That is 0.2 to 0.8 ms.
+  Results exactly in the middle are rounded away from zero. In Emu48 with a real ROM, the
+  calculator's own `+` gave the same for 1 + 5E-12 and 1.00000000001 + 5E-12.
 - The simulator has a keyboard, a display and a clock for tests. `examples/draw`,
   which uses all three, also works in Emu48 with a real ROM.
 

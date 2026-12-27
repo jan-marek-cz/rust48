@@ -20,8 +20,6 @@ Only if a program needs it:
 
 ## 2. Real numbers
 
-- [ ] Compare the rounding of results like 1 + 5E-12, exactly in the middle, with the
-      calculator. `Real` rounds them away from zero.
 - [ ] Square root and other functions
 
 ## 3. More types on the stack
