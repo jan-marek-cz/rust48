@@ -70,13 +70,17 @@ fn main() {
 }
 ```
 
-With `1`, `2.5`, `-3` and `10` on the stack, it leaves `2.625`.
+![The stack before, with 1, 2.5, -3 and 10, and after, with 2.625](docs/images/average.png)
+
+This is a drawing of the stack with the simulator's result. The calculator shows it in its
+own font.
 
 There is also a 3D game, [`examples/hunt`](examples/hunt/src/main.rs):
 
 ![A robot in a maze, seen from inside](docs/images/hunt.png)
 
-Both pictures are from the simulator, which is part of this repository.
+The pictures of the planet and the game are from the simulator, which is part of this
+repository.
 
 **The examples work in an emulator with a real ROM (Emu48 for Android), but no
 program has run on a real calculator yet.** A crash can erase the calculator's memory, so
