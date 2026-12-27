@@ -193,8 +193,8 @@ Before the work on code size, that was 78,334 and 130,718.
 
 ### 5. `hp48-rt` and hardware
 
-Done. `examples/hello` prints the right text in the simulator and, on 2026-12-27, in
-Emu48 for Android with a real ROM. The rest is only tested in the simulator:
+Done. `examples/hello` and the five programs in `examples/checks` give the expected
+results in the simulator and, on 2026-12-27, in Emu48 for Android with a real ROM:
 
 - `rustc` links a `bin` crate straight into a file for the calculator, without a
   separate linker. `examples/hello` is a normal Cargo project.
@@ -216,9 +216,8 @@ Emu48 for Android with a real ROM. The rest is only tested in the simulator:
 
 Next:
 
-- Run `examples/checks` in the emulator too: a panic, `exit`, too little memory,
-  arithmetic and repeated runs. `hello` uses none of these paths.
-- Run `hello` on an HP 48G+.
+- Run `hello` and `examples/checks` on an HP 48G+.
+- Run a stored program many times, and compare `MEM` before and after.
 - Compare the simulator's cycle counts with the real time.
 
 Not done:
