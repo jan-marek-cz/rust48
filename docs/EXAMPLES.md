@@ -27,7 +27,7 @@ make a backup, and use an emulator first. In Emu48, use "Load Object...". After
 loading the file into a variable, or transferring it with Kermit in binary mode,
 evaluate the variable. The output is a string on level 1.
 
-`examples/planet` draws a picture and waits for a key. In the simulator, 25 is ENTER:
+`examples/crab` draws a picture and waits for a key. In the simulator, 25 is ENTER:
 
 ```sh
 cargo run -- 25
