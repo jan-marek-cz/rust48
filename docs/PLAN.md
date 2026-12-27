@@ -188,6 +188,9 @@ Before the work on code size, that was 78,334 and 130,718.
   `uDebug` and `uDisplay`. "Small" makes `core::fmt` print numbers up to 46 %
   slower.
 
+  Decision: `core` keeps its panic messages by default. "No messages" stays an
+  option for programs that need the space.
+
 ### 5. `hp48-rt` and hardware
 
 - Save and restore the RPL registers, set up the Rust stack in memory obtained
