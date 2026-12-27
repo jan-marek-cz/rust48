@@ -823,6 +823,33 @@ fn interactive(libs: &Path, opt_level: &str) {
     let lines: Vec<_> = text.lines().take(14).map(|line| &line[..14]).collect();
     assert_eq!(lines.join("\n"), TEXT.trim());
 
+    let rows = [0, 1, 7, 10, 11, 20, 21, 22, 30, 31, 32, 33, 62, 63];
+    let (_, display) = start("rows", &[]);
+    for (y, row) in display.unwrap().iter().enumerate() {
+        assert_eq!(*row, [rows.contains(&y); 131], "{y}");
+    }
+
+    let (_, display) = start("edges", &[]);
+    let mut screen = Model([[true; 131]; 64]);
+    // From the font: rows of three pixels, the leftmost one is the highest bit.
+    let boxes = 0o75557;
+    let text = [0o55755, 0o20627, boxes, boxes, 0, boxes, 0o00360, boxes];
+    #[rustfmt::skip]
+    let places = [
+        (-6, 0), (100, -3), (101, 8), (102, 14), (103, 20), (104, 26), (3, 61), (50, 64),
+        (140, 30), (0, 40), (1, 46), (2, 52), (60, 58), (-40, 34),
+    ];
+    for (x, y) in places {
+        for (x, glyph) in (x..).step_by(4).zip(text) {
+            screen.fill(x, y, 4, 6, false);
+            for i in (0..15).filter(|i| glyph >> (14 - i) & 1 == 1) {
+                screen.set(x + i % 3, y + i / 3, true);
+            }
+        }
+    }
+    let (display, expected) = (picture(&display.unwrap()), picture(&screen.0));
+    assert!(display == expected, "{display}\nis not\n{expected}");
+
     // The display and keys are the system's again after an error, too.
     let args = ["--cfg=case=\"text\"", "-Clink-arg=--stack=130000"];
     let (name, source) = ("big", fixture("interactive"));
