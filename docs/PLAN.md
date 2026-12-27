@@ -193,7 +193,8 @@ Before the work on code size, that was 78,334 and 130,718.
 
 ### 5. `hp48-rt` and hardware
 
-Done, but only tested in the simulator:
+Done. `examples/hello` prints the right text in the simulator and, on 2026-12-27, in
+Emu48 for Android with a real ROM. The rest is only tested in the simulator:
 
 - `rustc` links a `bin` crate straight into a file for the calculator, without a
   separate linker. `examples/hello` is a normal Cargo project.
@@ -215,8 +216,9 @@ Done, but only tested in the simulator:
 
 Next:
 
-- Run `hello` in an emulator with the user's own ROM, then on an HP 48G+. Only that
-  shows whether the documentation, and our reading of it, are right.
+- Run a panic, `exit`, too little memory and repeated runs in the emulator too:
+  `hello` uses none of these paths.
+- Run `hello` on an HP 48G+.
 - Compare the simulator's cycle counts with the real time.
 
 Not done:

@@ -38,8 +38,9 @@ it in the simulator first:
 Cargo does not notice when the backend changes: run `cargo clean` in
 `examples/hello` after that.
 
-**No program has run on a real calculator or with a real ROM yet.** A crash can
-erase the calculator's memory, so make a backup, and use an emulator first. After
+**`hello` works in an emulator with a real ROM (Emu48 for Android), but no program
+has run on a real calculator yet.** A crash can erase the calculator's memory, so
+make a backup, and use an emulator first. In Emu48, use "Load Object...". After
 loading the file into a variable, or transferring it with Kermit in binary mode,
 evaluate the variable. The output is a string on level 1.
 
