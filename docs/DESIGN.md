@@ -104,6 +104,9 @@ code small is leaving out most of that:
 - A comparison at the end of a block is a test and a jump, without a `bool`.
 - Loops, division, multiplication and signed overflow checks are routines that
   all functions share. They call nothing, and need one level of RSTK.
+- Constants avoid these routines: multiplying doubles, adds and subtracts, and signed
+  division and remainders by powers of two shift or mask, with a correction for negative
+  numbers.
 - The linker picks the shortest form of every jump and call that reaches, and
   folds functions and constants that are equal. Statics are never folded.
 - The linker also moves equal sequences of instructions from all compiled functions to
@@ -279,6 +282,24 @@ locals, and faster checks and multiplication:
 
 The average of 19 programs is 38 % fewer cycles. Programs also got 7 to 11 %
 smaller. The examples were built with debug assertions in `core`, unlike now.
+
+### Arithmetic with constants
+
+Cycles for one operation on `i32` with overflow checks, without the loop around it:
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| `x / 2` | 4,150 | 180 |
+| `x % 8` | 3,970 | 140 |
+| `x / 10` | 4,150 | 3,210 |
+| `x * 10` | 820 | 470 |
+| `x * -5` | 4,420 | 470 |
+| `x * y`, y negative | 4,880 | 2,290 |
+| `x >> 4` | 500 | 110 |
+
+Division also skips leading zeros now, so small numbers are faster: `200 % 10` with `u32`
+went from 3,490 to 1,560. Printing numbers gains from that: `hello` takes 24 % fewer
+cycles and `quadratic` 32 %. Sizes changed by less than 1 %.
 
 ### Compact settings
 

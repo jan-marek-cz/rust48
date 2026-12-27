@@ -26,9 +26,7 @@ Only if a program needs it:
 
 - [ ] Fewer moves of D1. Perhaps a few percent, now that repeated code is there only
       once.
-- [ ] Division by powers of two for signed numbers, and checked multiplication by small
-      constants, without the general routines. These take most of the time in simple
-      drawing code.
+- [ ] Division by other constants, like 10, without the general routine.
 - [ ] Pass arguments in registers.
 - [ ] Keep a program in memory only once while it runs. Now it is there twice, so about
       60 KB is the most that fits a 48G+.

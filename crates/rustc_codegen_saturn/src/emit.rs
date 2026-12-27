@@ -811,6 +811,29 @@ impl Emitter {
         }
     }
 
+    /// `A = A * C` for signed numbers of less than 8 bytes, without anything above them.
+    /// Returns a test for whether that overflowed.
+    pub fn multiply_signed(&mut self, bytes: u64) -> &'static str {
+        self.call_shared(&format!("multiply_signed{bytes}"), |out| {
+            let p = format!("P= {}", 2 * bytes - 1);
+            let positive = out.new_label();
+            // Extend both. D gets the sign bit, and keeps it.
+            out.op("D=C W");
+            out.const_c(1 << (8 * bytes - 1));
+            out.ops(&[&p, "A=A+C WP", "P= 0", "A=A-C W", "CDEX W"]);
+            out.ops(&[&p, "C=C+D WP", "P= 0", "C=C-D W"]);
+            // Multiplying takes longer the more digits C has.
+            out.ops(&["B=C W", "B=B+B W"]);
+            out.op(format_args!("GONC {positive}"));
+            out.ops(&["C=-C W", "A=-A W"]);
+            out.label(&positive);
+            out.multiply_inline(8);
+            // The exact product, plus the sign bit, must be from 0 to twice that bit.
+            out.ops(&["C=D W", "A=A+C W", "B=A W", "A=A-C W", "C=C+C W"]);
+        });
+        "?B>=C W"
+    }
+
     /// `A = A * C` for 64 bits, and C = 1 if that overflowed, else 0. Destroys B,
     /// D, and R0 if `signed`.
     pub fn multiply_overflowing(&mut self, signed: bool) {
@@ -1045,11 +1068,21 @@ impl Emitter {
 
     fn divide_inline(&mut self, bytes: u64) {
         let [again, zero, subtract, next, large, end] = [(); 6].map(|()| self.new_label());
+        let (skip, begin) = (self.new_label(), self.new_label());
         // Bits leave A at the top and enter the remainder in C, while quotient
         // bits enter A at the bottom.
         self.op("B=C W");
         (2 * bytes..16).for_each(|_| self.op("ASL W"));
         self.const_c(8 * bytes - 1);
+        // Leading zeros would do nothing, so skip them.
+        self.label(&skip);
+        self.branch_if("?A#0 S", &begin);
+        self.op("ASL W");
+        (0..4).for_each(|_| self.op("C=C-1 B"));
+        self.op(format_args!("GONC {skip}"));
+        self.op("C=0 W");
+        self.op(format_args!("GOTO {end}"));
+        self.label(&begin);
         self.ops(&["D=C W", "C=0 W"]);
         self.label(&again);
         self.op("C=C+C W");
