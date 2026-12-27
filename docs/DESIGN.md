@@ -133,7 +133,7 @@ fix the backend, run the tests, and commit all of it together.
 
 These work: calls, recursion of any depth, function pointers, closures, trait
 objects, drops, references, structs, enums, arrays, slices, statics, `panic!`,
-multiplication, division, and linking against rlibs. 3,507 of the 3,564
+arithmetic on integers up to 64 bits, and linking against rlibs. 3,526 of the 3,564
 functions in `core`'s rlib compile, `core::fmt` included.
 
 What is missing is in [TODO.md](TODO.md).

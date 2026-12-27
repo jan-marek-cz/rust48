@@ -946,7 +946,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
     }
 
     /// Loads A and C.
-    fn load_both(&mut self, left: &Operand<'tcx>, right: &Operand<'tcx>) -> Result<()> {
+    pub fn load_both(&mut self, left: &Operand<'tcx>, right: &Operand<'tcx>) -> Result<()> {
         // Loading A must not destroy the right operand.
         if self.is_held(right, Reg::A)
             && let Value::Place(slot) = self.value(left)?
@@ -1915,8 +1915,10 @@ impl<'tcx> Lowering<'_, 'tcx> {
         left: &Operand<'tcx>,
         right: &Operand<'tcx>,
     ) -> Result<&'static str> {
-        if int.bytes > 4 {
-            return Err("checked 64-bit multiplication".into());
+        if int.bytes == 8 {
+            self.load_both(left, right)?;
+            self.out.multiply_overflowing(int.signed);
+            return Ok("?C#0 W");
         }
         // The 64-bit product is exact, so see whether it survives truncation.
         self.load(Reg::A, right)?;
@@ -2003,7 +2005,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
     }
 
     /// `A = A op C`, and C = 1 if that overflowed, else 0.
-    fn checked(&mut self, op: char, int: Int) {
+    pub fn checked(&mut self, op: char, int: Int) {
         let clean = self.out.is_clean(Reg::A, int.bytes);
         if int.signed {
             let name = if op == '+' { "add" } else { "subtract" };

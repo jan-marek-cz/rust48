@@ -10,6 +10,25 @@ macro_rules! operations {
                 neg(a, _b) = (!a) + 1;
                 bits(a, b) = (a & b) ^ (a | !b);
                 multiply(a, b) = a.wrapping_mul(b);
+                checked_multiply(a, b) = a * b;
+                checked_multiply_small(a, b) = (a >> 3) * (b >> (<$ty>::BITS - 5));
+                // The product is close to the limit, on either side.
+                checked_multiply_near(a, b) = {
+                    let (a, half) = (a | 1, <$ty>::BITS / 2);
+                    (a >> (b & 7)) * ((<$ty>::MAX / (a >> (b & 7) | 1)) + (b >> (half + 3) & 3) - 1)
+                };
+                overflowing_multiply(a, b) = {
+                    let (product, overflow) = a.overflowing_mul(b);
+                    product ^ overflow as $ty
+                };
+                checked_multiply_or(a, b) = a.checked_mul(b).unwrap_or(b);
+                saturating_add(a, b) = a.saturating_add(b);
+                saturating_sub(a, b) = a.saturating_sub(b);
+                saturating_mul(a, b) = a.saturating_mul(b);
+                saturating_near(a, b) = (a >> 1).saturating_add(b >> 1).saturating_sub(a) ^ a.saturating_add(1);
+                swap_bytes(a, b) = a.swap_bytes() ^ b;
+                reverse_bits(a, b) = a.reverse_bits() ^ b;
+                big_endian(a, b) = <$ty>::from_le_bytes((a ^ b).to_be_bytes());
                 divide(a, b) = a / b;
                 remainder(a, b) = a % b;
                 divide_small(a, b) = a / (b >> (<$ty>::BITS - 4)) ^ a % 16 ^ a / 4;
@@ -49,21 +68,6 @@ macro_rules! operations {
 }
 
 operations!(u8 i8 u16 i16 u32 i32 u64 i64);
-
-/// What does not support 64 bits yet.
-pub mod narrow {
-    macro_rules! narrow {
-        ($($ty:ident)*) => {$(
-            pub mod $ty {
-                operations!(@fns $ty
-                    checked_multiply(a, b) = a * b;
-                    checked_multiply_small(a, b) = (a >> 3) * (b >> (<$ty>::BITS - 5));
-                );
-            }
-        )*};
-    }
-    narrow!(u8 i8 u16 i16 u32 i32);
-}
 
 /// Its frame is too large to be crossed in single steps.
 #[unsafe(no_mangle)]

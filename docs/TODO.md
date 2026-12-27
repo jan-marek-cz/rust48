@@ -7,16 +7,6 @@ In the suggested order. How things work now is in [DESIGN.md](DESIGN.md).
 Parts of normal Rust that the compiler cannot translate yet. If a program needs one, the
 build stops with "is not supported" and says what. Nothing is miscompiled.
 
-First, because ordinary code with whole numbers runs into them:
-
-- [ ] Multiplication of 64-bit numbers with the overflow check, which is on by default:
-      `a * b` with `i64` or `u64`. `hp48-rt` already had to avoid it.
-- [ ] Addition and subtraction that stop at the limit: `a.saturating_add(b)`,
-      `a.saturating_sub(b)`
-- [ ] Reversing the order of bytes: `x.swap_bytes()`, `x.to_be_bytes()`
-
-Later:
-
 - [ ] `f32` and `f64`. The processor has no instructions for them, so they would be slow
       and large. Decide after arithmetic for `Real`, which may be the better choice for
       calculator programs: it has 12 decimal digits, like the calculator.

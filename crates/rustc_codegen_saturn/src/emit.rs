@@ -757,6 +757,149 @@ impl Emitter {
         }
     }
 
+    /// `A = A * C` for 64 bits, and C = 1 if that overflowed, else 0. Destroys B,
+    /// D, and R0 if `signed`.
+    pub fn multiply_overflowing(&mut self, signed: bool) {
+        let name = if signed { "signed" } else { "unsigned" };
+        self.call_shared(&format!("multiply_overflowing_{name}"), |out| {
+            if signed {
+                // Multiply the absolute values. R0 gets the sign of the result.
+                out.op("R0=A");
+                out.xor_field("S");
+                out.op("AR0EX");
+                out.negate_if(Reg::A, Reg::A);
+                out.negate_if(Reg::C, Reg::C);
+            }
+            out.count_overflows();
+            if signed {
+                let [positive, overflow, fine] = [(); 3].map(|()| out.new_label());
+                out.ops(&["C=R0", "C=C+C W"]);
+                out.op(format_args!("GONC {positive}"));
+                out.op("A=-A W");
+                out.branch_if("?A=0 W", &fine);
+                out.ops(&["C=A W", "C=C+C W"]);
+                out.op(format_args!("GONC {overflow}"));
+                out.op(format_args!("GOTO {fine}"));
+                out.label(&positive);
+                out.ops(&["C=A W", "C=C+C W"]);
+                out.op(format_args!("GONC {fine}"));
+                out.label(&overflow);
+                out.op("D=D+1 B");
+                out.label(&fine);
+            }
+            let end = out.new_label();
+            out.op("C=0 W");
+            out.branch_if("?D=0 B", &end);
+            out.op("C=C+1 A");
+            out.label(&end);
+        });
+        self.assume_clean(Reg::C, 1);
+    }
+
+    /// `A = A * C`, unsigned. The low byte of D is 0 if that did not overflow.
+    fn count_overflows(&mut self) {
+        let [ordered, again, skip, end] = [(); 4].map(|()| self.new_label());
+        // The loop runs once for every bit of C, so that should be the smaller one.
+        self.branch_if("?A>=C W", &ordered);
+        self.op("ACEX W");
+        self.label(&ordered);
+        self.ops(&["B=A W", "A=0 W", "D=0 W"]);
+        self.branch_if("?C=0 W", &end);
+        self.label(&again);
+        self.ops(&["SB=0", "CSRB"]);
+        self.branch_if("?SB=0", &skip);
+        self.op("A=A+B W");
+        self.op(format_args!("GONC {skip}"));
+        self.op("D=D+1 B");
+        self.label(&skip);
+        self.branch_if("?C=0 W", &end);
+        // C is not 0, so B will be added again, at least once. If it loses a bit
+        // here, that is an overflow. D counts up to 128 of them.
+        self.op("B=B+B W");
+        self.op(format_args!("GONC {again}"));
+        self.op("D=D+1 B");
+        self.op(format_args!("GOTO {again}"));
+        self.label(&end);
+    }
+
+    /// `A = A op C` for unsigned numbers of `bytes` bytes, or the nearest limit if
+    /// that overflows.
+    pub fn saturating(&mut self, op: char, bytes: u64) {
+        let clean = self.is_clean(Reg::A, bytes);
+        let name = if op == '+' { "add" } else { "subtract" };
+        self.call_shared(&format!("saturating_{name}{bytes}"), |out| {
+            let end = out.new_label();
+            out.op(format_args!("P= {}", 2 * bytes - 1));
+            out.op(format_args!("A=A{op}C WP"));
+            out.op(format_args!("GONC {end}"));
+            out.op("A=0 WP");
+            if op == '+' {
+                out.op("A=A-1 WP");
+            }
+            out.label(&end);
+            out.op("P= 0");
+        });
+        if clean {
+            self.assume_clean(Reg::A, bytes);
+        }
+    }
+
+    /// If C is not 0, a signed operation has overflowed. Then this replaces its
+    /// wrapped result in A by the limit on the other side.
+    pub fn saturate_signed(&mut self, bytes: u64) {
+        let clean = self.is_clean(Reg::A, bytes);
+        self.call_shared(&format!("saturate{bytes}"), |out| {
+            let [end, lowest, flip] = [(); 3].map(|()| out.new_label());
+            out.branch_if("?C=0 B", &end);
+            out.op(format_args!("P= {}", 2 * bytes - 1));
+            out.op("A=A+A WP");
+            out.op(format_args!("GONC {lowest}"));
+            out.ops(&["A=0 WP", "A=A-1 WP"]);
+            out.op(format_args!("GOTO {flip}"));
+            out.label(&lowest);
+            out.op("A=0 WP");
+            out.label(&flip);
+            out.ops(&["LC(1) 8", "A=A+C P", "P= 0"]);
+            out.label(&end);
+        });
+        if clean {
+            self.assume_clean(Reg::A, bytes);
+        }
+    }
+
+    /// Sets C to the bytes of A, a number of `bytes` bytes, in reverse order.
+    /// Destroys A.
+    pub fn swap_bytes(&mut self, bytes: u64) {
+        // P counts up to 16, where it becomes 0 and sets carry.
+        self.op(format_args!("P= {}", 16 - bytes));
+        self.call_shared("swap_bytes", |out| {
+            let again = out.new_label();
+            out.op("C=0 W");
+            out.label(&again);
+            out.ops(&["CSL W", "CSL W", "C=A B", "ASR W", "ASR W", "P=P+1"]);
+            out.op(format_args!("GONC {again}"));
+        });
+        self.assume_clean(Reg::C, bytes);
+    }
+
+    /// The same for bits. Destroys B, too.
+    pub fn reverse_bits(&mut self, bytes: u64) {
+        self.const_c(8 * bytes - 1);
+        self.op("B=C B");
+        self.call_shared("reverse_bits", |out| {
+            let (again, skip) = (out.new_label(), out.new_label());
+            out.op("C=0 W");
+            out.label(&again);
+            out.ops(&["C=C+C W", "SB=0", "ASRB"]);
+            out.branch_if("?SB=0", &skip);
+            out.op("C=C+1 B");
+            out.label(&skip);
+            out.op("B=B-1 B");
+            out.op(format_args!("GONC {again}"));
+        });
+        self.assume_clean(Reg::C, bytes);
+    }
+
     /// Sets C to the number of bits set in A, destroying A.
     pub fn count_ones(&mut self) {
         self.call_shared("count_ones", Self::count_ones_inline);

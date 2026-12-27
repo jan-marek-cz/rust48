@@ -108,9 +108,7 @@ impl Real {
 
     /// All digits as an integer, without zeros at the end.
     pub fn mantissa(self) -> i64 {
-        let digits = (0..self.count()).fold(0_i64, |sum, i| {
-            sum.wrapping_mul(10) + i64::from(self.digit(i))
-        });
+        let digits = (0..self.count()).fold(0_i64, |sum, i| sum * 10 + i64::from(self.digit(i)));
         if self.is_negative() { -digits } else { digits }
     }
 
@@ -129,8 +127,7 @@ impl Real {
             if value.unsigned_abs() > i64::MAX as u64 / 10 {
                 return None;
             }
-            // The backend has no checked 64-bit multiplication.
-            value = value.wrapping_mul(10);
+            value *= 10;
         }
         Some(value)
     }

@@ -286,17 +286,11 @@ fn integers_match_the_host() {
     ignore_expected_panics();
     let mut entries = vec!["large_frame"];
     entries.extend(names(integers::u8::ALL));
-    entries.extend(names(integers::narrow::u8::ALL));
     entries.extend(names(integers::i8::ALL));
-    entries.extend(names(integers::narrow::i8::ALL));
     entries.extend(names(integers::u16::ALL));
-    entries.extend(names(integers::narrow::u16::ALL));
     entries.extend(names(integers::i16::ALL));
-    entries.extend(names(integers::narrow::i16::ALL));
     entries.extend(names(integers::u32::ALL));
-    entries.extend(names(integers::narrow::u32::ALL));
     entries.extend(names(integers::i32::ALL));
-    entries.extend(names(integers::narrow::i32::ALL));
     entries.extend(names(integers::u64::ALL));
     entries.extend(names(integers::i64::ALL));
     // As different threads, because this takes a while.
@@ -313,17 +307,11 @@ fn integers_match_the_host() {
 fn check_integers(program: &Program) {
     let mut machine = Machine::new(program);
     check_type!(machine, integers::u8::ALL, u8, u8);
-    check_type!(machine, integers::narrow::u8::ALL, u8, u8);
     check_type!(machine, integers::i8::ALL, i8, u8);
-    check_type!(machine, integers::narrow::i8::ALL, i8, u8);
     check_type!(machine, integers::u16::ALL, u16, u16);
-    check_type!(machine, integers::narrow::u16::ALL, u16, u16);
     check_type!(machine, integers::i16::ALL, i16, u16);
-    check_type!(machine, integers::narrow::i16::ALL, i16, u16);
     check_type!(machine, integers::u32::ALL, u32, u32);
-    check_type!(machine, integers::narrow::u32::ALL, u32, u32);
     check_type!(machine, integers::i32::ALL, i32, u32);
-    check_type!(machine, integers::narrow::i32::ALL, i32, u32);
     check_type!(machine, integers::u64::ALL, u64, u64);
     check_type!(machine, integers::i64::ALL, i64, u64);
 
