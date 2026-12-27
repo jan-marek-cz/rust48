@@ -975,6 +975,46 @@ fn interactive(libs: &Path, opt_level: &str) {
     let run = run_interactive(libs, opt_level, &source, name, &[], &[], &events, &mut look);
     assert_eq!(run.outcome, output("Goodbye!\n".into()));
 
+    // One key every half second.
+    let mut type_keys = |source: &Path, name: &str, keys: &[u8]| {
+        let events: Vec<_> = (2..)
+            .zip(keys)
+            .flat_map(|(i, key)| {
+                let time = ms(500) * i;
+                [(time, Press(*key)), (time + ms(50), Release(*key))]
+            })
+            .collect();
+        run_interactive(libs, opt_level, source, name, &[], &[], &events, &mut look)
+    };
+    #[rustfmt::skip]
+    let keys = [
+        // The form: a key that does nothing, +/-, backspace, down, left, down, 7 . . 5,
+        // down, DEL, down twice, ENTER. Once more: up, ON.
+        1, 26, 29, 17, 16, 17, 31, 47, 47, 37, 17, 28, 17, 17, 25, 11, 45,
+        // The lists, with one item too far down and up.
+        17, 17, 17, 17, 17, 17, 17, 17, 11, 25, 25, 45,
+        // Yes, no, ON, and the message.
+        25, 18, 18, 25, 45, 25,
+    ];
+    let run = type_keys(&fixture("dialogs"), "dialogs", &keys);
+    let values = "12\n7.5\n0\n0.05\n2\n";
+    let expected = format!(
+        "1234567890\ntrue 9\n{values}false 10\n{values}\
+         Some(7)\nSome(1)\nNone\nNone\ntrue\nfalse\nfalse\n"
+    );
+    assert_eq!(run.outcome, output(expected));
+
+    // 7.85 % for 10 years, paid yearly: 1480.2276. Without years there is only a message,
+    // and after "no" the form continues.
+    let form = root.join("examples/form/src/main.rs");
+    #[rustfmt::skip]
+    let keys = [
+        17, 28, 31, 47, 32, 37, 17, 28, 25, 25, 41, 46, 17, 18, 25, 18, 25, 25, 25,
+    ];
+    let run = type_keys(&form, "form", &keys);
+    assert_eq!(run.stack, [hp48::Object::Real(0x0148_0230_0000_0003)]);
+    assert!(type_keys(&form, "form", &[45]).stack.is_empty());
+
     // Hits the wall, starts again, turns, pauses, and ends.
     #[rustfmt::skip]
     let keys = [(1000, 25), (8000, 25), (9000, 11), (9500, 25), (11000, 25), (11400, hp48::ON)];

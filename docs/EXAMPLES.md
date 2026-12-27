@@ -71,6 +71,11 @@ press, counted from the top left. It prints the display at the end:
 cargo run -- 18 17 45
 ```
 
+`examples/form` calculates the payments for a loan. Up and down select a field, digits,
+the point and +/- type a number, backspace and DEL delete, and left and right change the
+choice. ENTER asks whether to leave the payment on the stack, and ON ends the program.
+With the numbers it starts with, the payment is `188.71`.
+
 `examples/snake` is a game. The arrow keys steer, ENTER starts and pauses, and ON ends it
 and leaves the best score on the stack. It becomes faster with every piece of food.
 

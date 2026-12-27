@@ -1,0 +1,18 @@
+[package]
+name = "form"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+hp48-rt = { path = "../../crates/hp48-rt" }
+
+# Small programs, but with checks for overflow. `--release` drops these.
+[profile.dev]
+opt-level = 2
+debug-assertions = false
+overflow-checks = true
+
+# Not part of the main workspace, which is built for the host.
+[workspace]

@@ -107,6 +107,7 @@ Keep the first two lines and `#[unsafe(no_mangle)]`. There is no `std`, so no `S
 | `Real` | the calculator's numbers, with 12 digits: `+`, `-`, `*`, `/`, `sqrt`, comparisons, `to_int`, `mantissa` and `exponent` |
 | `keys` | the keyboard: `wait`, `next`, `is_down`, `Repeat` |
 | `screen` | pixels, rectangles, pictures and text on the display |
+| `ui` | forms with numbers and choices, and dialogs: `Form`, `message`, `ask`, `choose` |
 | `time` | the clock: `ticks`, `pause` |
 | `exit` | ends the program from anywhere |
 
@@ -119,6 +120,7 @@ and [EXAMPLES.md](EXAMPLES.md) says how to run them:
 | `examples/planet` | a picture and text on the display |
 | `examples/stack` | numbers, strings and lists from the stack |
 | `examples/draw` | display and keys |
+| `examples/form` | a form and dialogs |
 | `examples/snake` | a game: time, random numbers, showing only what changed, a larger stack |
 | `examples/hunt` | a 3D game: fixed point numbers, tables made by the compiler, scaled pictures |
 | `examples/checks` | panics, `exit`, larger calculations |

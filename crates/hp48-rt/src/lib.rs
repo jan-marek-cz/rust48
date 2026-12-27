@@ -25,6 +25,7 @@ mod real;
 pub mod screen;
 pub mod stack;
 pub mod time;
+pub mod ui;
 
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
