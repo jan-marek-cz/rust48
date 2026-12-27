@@ -93,10 +93,7 @@ fn stops_on_what_compiled_code_must_not_do() {
     );
     assert_eq!(trap(" C=RSTK\n RTN"), Some(Trap::ReturnStackUnderflow));
     assert_eq!(trap("again:\n GOTO again"), Some(Trap::CycleLimit));
-    assert!(matches!(
-        trap(" SETDEC\n RTN"),
-        Some(Trap::Unimplemented(_))
-    ));
+    assert!(matches!(trap(" RTI\n RTN"), Some(Trap::Unimplemented(_))));
 }
 #[test]
 fn code_may_change_itself() {

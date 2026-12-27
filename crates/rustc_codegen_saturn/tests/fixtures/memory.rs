@@ -457,3 +457,57 @@ pub fn overlapping(a: u32, b: u32) -> u32 {
     let q = four(v, t);
     blend(q[3] ^ v, q[2].wrapping_add(q[0]), q[1] ^ q[3])
 }
+
+#[derive(Clone, Copy)]
+enum Mixed {
+    One(u64),
+    Two(u64, u64),
+    None,
+}
+
+/// The same without `Copy`, so that clones are made one by one.
+#[derive(Clone)]
+enum Owned {
+    One(u64),
+    Two(u64, u64),
+    None,
+}
+
+/// Copies of more than 32 bytes over long distances, while registers hold locals
+/// and halves of other values.
+#[unsafe(no_mangle)]
+pub fn long_copies(a: u32, b: u32) -> u32 {
+    let wide = (a as u64) << 32 | b as u64;
+    let mixed = [Mixed::One(wide), Mixed::None, Mixed::Two(wide, 5)].into_iter();
+    let owned = [Owned::Two(7, wide), Owned::None, Owned::One(wide)].into_iter();
+    let mut acc = mixed.clone().count() as u32 + b % 8;
+    acc = acc * 10 + owned.clone().count() as u32;
+    for value in mixed.clone() {
+        acc = match value {
+            Mixed::One(x) => mix(acc, x),
+            Mixed::Two(x, y) => mix(mix(acc, x), y),
+            Mixed::None => acc ^ 1,
+        };
+    }
+    for value in owned.clone() {
+        acc = match value {
+            Owned::One(x) => mix(acc, x),
+            Owned::Two(x, y) => mix(mix(acc, x), y),
+            Owned::None => acc ^ 1,
+        };
+    }
+    acc
+}
+
+/// The same without anything else, because that changes which registers are used.
+#[unsafe(no_mangle)]
+pub fn copied_iterator(a: u32, b: u32) -> u32 {
+    let all = [Mixed::One(a as u64), Mixed::None];
+    (all.into_iter().clone().count() as u32).wrapping_add(b)
+}
+
+#[unsafe(no_mangle)]
+pub fn cloned_iterator(a: u32, b: u32) -> u32 {
+    let all = [Owned::One(a as u64), Owned::None];
+    (all.into_iter().clone().count() as u32).wrapping_add(b)
+}

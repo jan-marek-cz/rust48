@@ -121,6 +121,34 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 }
                 self.out.put(Reg::C, dest, bytes);
             }
+            "saturating_add" | "saturating_sub" => {
+                let int = self.int(dest.layout.ty)?;
+                let op = if name.as_str() == "saturating_add" {
+                    '+'
+                } else {
+                    '-'
+                };
+                self.load_both(arg(0), arg(1))?;
+                if int.signed {
+                    self.checked(op, int);
+                    self.out.saturate_signed(int.bytes);
+                } else {
+                    self.out.saturating(op, int.bytes);
+                }
+                self.out.put(Reg::A, dest, bytes);
+            }
+            "bswap" | "bitreverse" => {
+                if bytes > 8 {
+                    return Err(format!("the {name} intrinsic on 128 bits"));
+                }
+                self.load(Reg::A, arg(0))?;
+                if name.as_str() == "bswap" {
+                    self.out.swap_bytes(bytes);
+                } else {
+                    self.out.reverse_bits(bytes);
+                }
+                self.out.put(Reg::C, dest, bytes);
+            }
             "exact_div" => {
                 let int = self.int(dest.layout.ty)?;
                 let result = self.divide(false, int, arg(0), arg(1))?;

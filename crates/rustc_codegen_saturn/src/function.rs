@@ -32,7 +32,7 @@ use rustc_middle::ty::{self, Instance, InstanceKind, ShimKind, Ty, TyCtxt};
 use rustc_span::{RemapPathScopeComponents, Span, Spanned, Symbol};
 
 use crate::data::{Address, Data};
-use crate::emit::{Emitter, Reg, State, VIRTUAL, home, opposite};
+use crate::emit::{Emitter, Entry, Reg, State, VIRTUAL, home, opposite};
 use crate::frame::{Layout, Locals, Moves, has_no_effect, unused_locals, weights};
 use crate::place::{Base, Slot};
 
@@ -66,6 +66,8 @@ pub struct Lowering<'a, 'tcx> {
     /// address goes if the function has to `save` it.
     return_slot: i64,
     save: bool,
+    /// See `Entry`.
+    check: bool,
     live_in: IndexVec<BasicBlock, DenseBitSet<Local>>,
     /// Blocks that are never reached.
     impossible: DenseBitSet<BasicBlock>,
@@ -163,6 +165,7 @@ pub fn lower<'tcx>(
         frame: 0,
         return_slot: 0,
         save: false,
+        check: false,
         live_in: IndexVec::new(),
         impossible: DenseBitSet::new_empty(body.basic_blocks.len()),
         weights: IndexVec::new(),
@@ -257,6 +260,8 @@ pub fn lower<'tcx>(
     }
 
     fx.save = calls && returns;
+    // Without a return, a call that is only a jump can lead here again, too.
+    fx.check = calls || !returns;
     if fx.save {
         reserved.push(return_slot);
     }
@@ -352,6 +357,7 @@ pub fn lower<'tcx>(
             fx.slots[*local] = *offset;
         }
         fx.moved.clear();
+        fx.out.homes = homes.iter().map(|(_, index)| index + 1).max().unwrap_or(0);
         for &(local, index) in &homes {
             if depths[local].is_some() {
                 fx.moved.push((local, fx.slots[local]));
@@ -463,7 +469,12 @@ impl<'tcx> Lowering<'_, 'tcx> {
         let body = self.body;
         self.panics = false;
         self.starts = IndexVec::from_elem(None, &body.basic_blocks);
-        self.out.enter(self.return_slot, self.save);
+        self.out.enter(Entry {
+            frame: self.frame,
+            return_slot: self.return_slot,
+            save: self.save,
+            check: self.check,
+        });
         self.out.new_statement();
         if let Some(tuple) = body.spread_arg {
             let tuple = self.place(tuple.into())?;
@@ -946,7 +957,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
     }
 
     /// Loads A and C.
-    fn load_both(&mut self, left: &Operand<'tcx>, right: &Operand<'tcx>) -> Result<()> {
+    pub fn load_both(&mut self, left: &Operand<'tcx>, right: &Operand<'tcx>) -> Result<()> {
         // Loading A must not destroy the right operand.
         if self.is_held(right, Reg::A)
             && let Value::Place(slot) = self.value(left)?
@@ -1915,8 +1926,10 @@ impl<'tcx> Lowering<'_, 'tcx> {
         left: &Operand<'tcx>,
         right: &Operand<'tcx>,
     ) -> Result<&'static str> {
-        if int.bytes > 4 {
-            return Err("checked 64-bit multiplication".into());
+        if int.bytes == 8 {
+            self.load_both(left, right)?;
+            self.out.multiply_overflowing(int.signed);
+            return Ok("?C#0 W");
         }
         // The 64-bit product is exact, so see whether it survives truncation.
         self.load(Reg::A, right)?;
@@ -2003,7 +2016,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
     }
 
     /// `A = A op C`, and C = 1 if that overflowed, else 0.
-    fn checked(&mut self, op: char, int: Int) {
+    pub fn checked(&mut self, op: char, int: Int) {
         let clean = self.out.is_clean(Reg::A, int.bytes);
         if int.signed {
             let name = if op == '+' { "add" } else { "subtract" };
@@ -2167,6 +2180,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
         let mut copies = vec![];
         let mut others = vec![];
         for (to, value) in args {
+            self.out.reach(to.offset);
             let bytes = to.layout.size.bytes();
             match &value {
                 _ if bytes == 0 => {}
@@ -2260,7 +2274,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
         let end = &data.terminator;
         match &end.kind {
             TerminatorKind::Goto { target, .. } => self.goto(*target),
-            TerminatorKind::Return => self.out.leave(self.return_slot, self.save),
+            TerminatorKind::Return => self.out.leave(),
             TerminatorKind::Unreachable => self.panic(),
             // The optimizer uses this for panics inside `core`.
             TerminatorKind::UnwindTerminate(_) => {

@@ -1,6 +1,17 @@
 //! The calculator's real numbers.
 
+use core::cmp::Ordering;
 use core::fmt::{self, Write};
+use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
+
+unsafe extern "C" {
+    safe fn __hp48_real_add(a: u64, b: u64) -> u64;
+    safe fn __hp48_real_multiply(a: u64, b: u64) -> u64;
+    /// `b` must not be 0.
+    safe fn __hp48_real_divide(a: u64, b: u64) -> u64;
+    /// `a` must not be negative.
+    safe fn __hp48_real_sqrt(a: u64) -> u64;
+}
 
 const DIGITS: u32 = 12;
 /// 1 with twelve zeros. Mantissas are below this.
@@ -9,12 +20,15 @@ const LIMIT: u64 = 1_000_000_000_000;
 /// A real number like the calculator has them: 12 decimal digits, and an exponent
 /// from -499 to 499.
 ///
-/// There is no arithmetic. Programs can get at the digits, though: a number is
-/// `mantissa() * 10^exponent()`.
+/// Results are rounded to 12 digits, half away from zero. Like for integers, `+`, `-`,
+/// `*` and `/` panic if a result is too large and for a division by zero, and
+/// `checked_add` and the like return `None`. What is too small becomes zero.
+///
+/// The digits are available, too: a number is `mantissa() * 10^exponent()`.
 //
 // The nibbles from the lowest are three digits of the exponent, which is modulo 1000,
 // twelve digits with a decimal point after the highest one, and 9 if negative.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct Real(u64);
 
 impl Real {
@@ -77,6 +91,68 @@ impl Real {
         self.0
     }
 
+    pub fn abs(self) -> Real {
+        Real(self.0 & u64::MAX >> 4)
+    }
+
+    pub fn is_zero(self) -> bool {
+        // Without the sign and the exponent.
+        self.0 << 4 >> 16 == 0
+    }
+
+    pub fn checked_add(self, other: Real) -> Option<Real> {
+        valid(__hp48_real_add(self.0, other.0))
+    }
+
+    pub fn checked_sub(self, other: Real) -> Option<Real> {
+        self.checked_add(-other)
+    }
+
+    pub fn checked_mul(self, other: Real) -> Option<Real> {
+        valid(__hp48_real_multiply(self.0, other.0))
+    }
+
+    /// Returns `None` for a division by zero, too.
+    pub fn checked_div(self, other: Real) -> Option<Real> {
+        if other.is_zero() {
+            return None;
+        }
+        valid(__hp48_real_divide(self.0, other.0))
+    }
+
+    /// The square root. Panics for a negative number.
+    #[track_caller]
+    pub fn sqrt(self) -> Real {
+        match self.checked_sqrt() {
+            Some(result) => result,
+            None => panic!("square root of a negative number"),
+        }
+    }
+
+    /// The square root, or `None` for a negative number.
+    pub fn checked_sqrt(self) -> Option<Real> {
+        if self.is_negative() && !self.is_zero() {
+            return None;
+        }
+        Some(Real(__hp48_real_sqrt(self.0)))
+    }
+
+    /// A number that is larger if the real number is.
+    fn order(self) -> i64 {
+        if self.is_zero() {
+            return 0;
+        }
+        // The exponent as a number from 1 to 999, still in decimal digits.
+        let exponent = self.0 & 0xFFF;
+        let exponent = if exponent < 0x500 {
+            exponent + 0x500
+        } else {
+            exponent - 0x500
+        };
+        let size = (exponent << 48 | self.0 << 4 >> 16) as i64;
+        if self.is_negative() { -size } else { size }
+    }
+
     pub fn is_negative(self) -> bool {
         self.0 >> 60 != 0
     }
@@ -108,9 +184,7 @@ impl Real {
 
     /// All digits as an integer, without zeros at the end.
     pub fn mantissa(self) -> i64 {
-        let digits = (0..self.count()).fold(0_i64, |sum, i| {
-            sum.wrapping_mul(10) + i64::from(self.digit(i))
-        });
+        let digits = (0..self.count()).fold(0_i64, |sum, i| sum * 10 + i64::from(self.digit(i)));
         if self.is_negative() { -digits } else { digits }
     }
 
@@ -129,11 +203,104 @@ impl Real {
             if value.unsigned_abs() > i64::MAX as u64 / 10 {
                 return None;
             }
-            // The backend has no checked 64-bit multiplication.
-            value = value.wrapping_mul(10);
+            value *= 10;
         }
         Some(value)
     }
+}
+
+/// The result of a routine, which has all bits set if it is too large.
+fn valid(bits: u64) -> Option<Real> {
+    (bits != u64::MAX).then_some(Real(bits))
+}
+
+impl PartialEq for Real {
+    fn eq(&self, other: &Real) -> bool {
+        self.order() == other.order()
+    }
+}
+
+impl Eq for Real {}
+
+impl PartialOrd for Real {
+    fn partial_cmp(&self, other: &Real) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Real {
+    fn cmp(&self, other: &Real) -> Ordering {
+        self.order().cmp(&other.order())
+    }
+}
+
+impl Neg for Real {
+    type Output = Real;
+
+    fn neg(self) -> Real {
+        if self.is_zero() {
+            Real::ZERO
+        } else if self.is_negative() {
+            self.abs()
+        } else {
+            Real(self.0 | 9 << 60)
+        }
+    }
+}
+
+macro_rules! operators {
+    ($($operator:ident $name:ident $assign:ident $assign_name:ident $checked:ident)*) => {$(
+        impl $operator for Real {
+            type Output = Real;
+
+            #[track_caller]
+            fn $name(self, other: Real) -> Real {
+                match self.$checked(other) {
+                    Some(result) => result,
+                    None => too_large(),
+                }
+            }
+        }
+
+        impl $assign for Real {
+            #[track_caller]
+            fn $assign_name(&mut self, other: Real) {
+                *self = $operator::$name(*self, other);
+            }
+        }
+    )*};
+}
+
+operators! {
+    Add add AddAssign add_assign checked_add
+    Sub sub SubAssign sub_assign checked_sub
+    Mul mul MulAssign mul_assign checked_mul
+}
+
+impl Div for Real {
+    type Output = Real;
+
+    #[track_caller]
+    fn div(self, other: Real) -> Real {
+        match self.checked_div(other) {
+            Some(result) => result,
+            None if other.is_zero() => panic!("attempt to divide by zero"),
+            None => too_large(),
+        }
+    }
+}
+
+impl DivAssign for Real {
+    #[track_caller]
+    fn div_assign(&mut self, other: Real) {
+        *self = *self / other;
+    }
+}
+
+#[cold]
+#[track_caller]
+fn too_large() -> ! {
+    panic!("the real number is too large")
 }
 
 impl From<i32> for Real {

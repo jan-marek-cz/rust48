@@ -59,6 +59,7 @@ way, there. Expected results:
 | `math` | `Run 1, 16 checks` and `All OK`, every time |
 | `message` | `Before the panic`, the place in the source, `the answer is 42` |
 | `index` | `Before the bad index`, `panicked: overflow, bad index or similar` |
+| `overflow` | `1 to 20: 210`, `panicked: stack overflow` |
 | `exit` | `exit works` |
 | `nomem` | no text, but the error "Insufficient Memory" (needs a calculator with at most 128 KB) |
 
@@ -67,7 +68,10 @@ way, there. Expected results:
 | File | Before | After |
 |---|---|---|
 | `prime` | `1000` | `1009`, the next prime |
+| `average` | `1`, `2.5`, `-3`, `10` | `2.625`, the average of all numbers |
+| `quadratic` | `2`, `-3`, `-35` | `5`, `-3.5`, the solutions of 2x² - 3x - 35 = 0 |
 | `reverse` | `"Saturn"` | `"nrutaS"` |
+| `sort` | `{ 3 1 20 -4 }` | `{ -4 1 3 20 }` |
 
 With a wrong argument, that stays on the stack below the message. In the simulator,
 `--push` puts something on the stack:

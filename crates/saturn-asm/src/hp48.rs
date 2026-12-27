@@ -14,6 +14,7 @@ pub const GETPTR: u32 = 0x067D2;
 pub const POP_NUMBER: u32 = 0x06641;
 pub const GETTEMP: u32 = 0x039BE;
 pub const GPMEMERR: u32 = 0x065AA;
+pub const SKIPOB: u32 = 0x03019;
 
 /// Objects start with the address of their prolog.
 pub const DOCOL: u32 = 0x02D9D;
@@ -21,6 +22,9 @@ pub const DOCODE: u32 = 0x02DCC;
 pub const DOCSTR: u32 = 0x02A2C;
 pub const DOBINT: u32 = 0x02911;
 pub const DOREAL: u32 = 0x02933;
+pub const DOCMP: u32 = 0x02977;
+pub const DOHSTR: u32 = 0x02A4E;
+pub const DOLIST: u32 = 0x02A74;
 pub const SEMI: u32 = 0x0312B;
 /// The RPL command that collects garbage.
 pub const GARBAGE: u32 = 0x05F42;
@@ -67,6 +71,15 @@ const STACK_EXIT: &str = include_str!("hp48/stack_exit.s");
 const STACK_ENTER: &str = include_str!("hp48/stack_enter.s");
 const STACK_NOTE: &str = include_str!("hp48/stack_note.s");
 const RUNTIME: &str = include_str!("hp48/runtime.s");
+const REAL: &str = include_str!("hp48/real.s");
+/// The checks for stack overflow. They need `__hp48_state` and `__hp48_overflowed`.
+pub const ENTER: &str = include_str!("hp48/enter.s");
+
+/// Functions that need at most this many nibbles do not say so when they check the
+/// stack, or do not check it if they call nothing.
+pub const SMALL_FRAME: u32 = 128;
+/// What the stack has below its limit: a small function can call another one.
+const RESERVE: u32 = 2 * SMALL_FRAME;
 
 /// How much memory a program gets, in bytes.
 #[derive(Clone, Copy, Debug)]
@@ -98,10 +111,11 @@ pub fn object(sources: &[&str], memory: Memory) -> Result<Vec<u8>, String> {
             ("{ATTNFLG}", ADDR_ATTNFLG),
             ("{IRAM@}", IRAM),
             ("{GetTime++}", GET_TIME),
+            ("{SKIPOB}", SKIPOB),
         ],
     );
     let mut sources = sources.to_vec();
-    sources.push(&runtime);
+    sources.extend([&runtime, REAL, ENTER]);
     // The state must be there even if nothing refers to it.
     let program = link(&sources, &["__hp48_start", "__hp48_state"], 0)?;
     let state = program.symbols["__hp48_state"];
@@ -112,7 +126,17 @@ pub fn object(sources: &[&str], memory: Memory) -> Result<Vec<u8>, String> {
     image.resize(16 * words, 0);
 
     let output = image.len() as u32;
-    let end = output + 2 * (memory.output + memory.stack).next_multiple_of(4);
+    let limit = output + 2 * memory.output.next_multiple_of(4) + RESERVE;
+    let end = limit + 2 * memory.stack.next_multiple_of(4);
+    // Just below is where a function without a result finds its return address.
+    let start = end - 8;
+    for (name, address) in [("__hp48_stack_limit", limit), ("__hp48_stack_full", start)] {
+        if let Some(at) = program.symbols.get(name) {
+            // After the opcode of the first instruction. The loader relocates it.
+            let at = *at as usize + 2;
+            write(&mut image[at..at + 5], address);
+        }
+    }
     let stack = program.symbols.get("__hp48_stack").copied();
     // The large string, and room for all results: these come from the output buffer.
     // There they take at least 4 bytes and what they contain, and in memory less than
@@ -141,8 +165,7 @@ pub fn object(sources: &[&str], memory: Memory) -> Result<Vec<u8>, String> {
         ("{last_word}", words as u32 - 1),
         ("{state}", state),
         ("{output}", output),
-        // Just below is where a function without a result finds its return address.
-        ("{stack}", end - 8),
+        ("{stack}", start),
         ("{start}", program.symbols["__hp48_start"]),
     ];
     let [enter, note, exit] = match stack {

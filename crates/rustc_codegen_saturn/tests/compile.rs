@@ -27,7 +27,9 @@ mod milestone1;
 const PANIC: &str = "__ferrosat_panic";
 /// Stops the simulator with an illegal instruction (0E8x).
 const RUNTIME: &str = ".global __ferrosat_panic\n GOVLNG #FFFF0\n\
-                       .global __ferrosat_panic_in_core\n GOVLNG #FFFF0";
+                       .global __ferrosat_panic_in_core\n GOVLNG #FFFF0\n\
+                       .global __hp48_overflowed\n GOVLNG #FFFF0\n\
+                       .global __hp48_state\n BSS 8";
 
 /// Directories with `core` and the other libraries, compiled by this backend.
 static LIBS: LazyLock<PathBuf> = LazyLock::new(|| build_libs("debug", "0"));
@@ -116,7 +118,7 @@ fn compile_with(
     entries.push(PANIC);
     let libs = ["core", "upstream", "panic_handler"]
         .map(|name| std::fs::read(libs.join(format!("lib{name}.rlib"))).unwrap());
-    let mut sources = vec![asm.as_str(), RUNTIME];
+    let mut sources = vec![asm.as_str(), RUNTIME, saturn_asm::hp48::ENTER];
     for lib in &libs {
         sources.extend(saturn_asm::objects(lib).unwrap());
     }
@@ -286,17 +288,11 @@ fn integers_match_the_host() {
     ignore_expected_panics();
     let mut entries = vec!["large_frame"];
     entries.extend(names(integers::u8::ALL));
-    entries.extend(names(integers::narrow::u8::ALL));
     entries.extend(names(integers::i8::ALL));
-    entries.extend(names(integers::narrow::i8::ALL));
     entries.extend(names(integers::u16::ALL));
-    entries.extend(names(integers::narrow::u16::ALL));
     entries.extend(names(integers::i16::ALL));
-    entries.extend(names(integers::narrow::i16::ALL));
     entries.extend(names(integers::u32::ALL));
-    entries.extend(names(integers::narrow::u32::ALL));
     entries.extend(names(integers::i32::ALL));
-    entries.extend(names(integers::narrow::i32::ALL));
     entries.extend(names(integers::u64::ALL));
     entries.extend(names(integers::i64::ALL));
     // As different threads, because this takes a while.
@@ -313,17 +309,11 @@ fn integers_match_the_host() {
 fn check_integers(program: &Program) {
     let mut machine = Machine::new(program);
     check_type!(machine, integers::u8::ALL, u8, u8);
-    check_type!(machine, integers::narrow::u8::ALL, u8, u8);
     check_type!(machine, integers::i8::ALL, i8, u8);
-    check_type!(machine, integers::narrow::i8::ALL, i8, u8);
     check_type!(machine, integers::u16::ALL, u16, u16);
-    check_type!(machine, integers::narrow::u16::ALL, u16, u16);
     check_type!(machine, integers::i16::ALL, i16, u16);
-    check_type!(machine, integers::narrow::i16::ALL, i16, u16);
     check_type!(machine, integers::u32::ALL, u32, u32);
-    check_type!(machine, integers::narrow::u32::ALL, u32, u32);
     check_type!(machine, integers::i32::ALL, i32, u32);
-    check_type!(machine, integers::narrow::i32::ALL, i32, u32);
     check_type!(machine, integers::u64::ALL, u64, u64);
     check_type!(machine, integers::i64::ALL, i64, u64);
 
@@ -472,7 +462,10 @@ fn loops_match_the_host() {
 
 #[test]
 fn memory_matches_the_host() {
-    let functions: [Function; 15] = [
+    let functions: [Function; 18] = [
+        ("long_copies", memory::long_copies),
+        ("copied_iterator", memory::copied_iterator),
+        ("cloned_iterator", memory::cloned_iterator),
         ("dead_stores", memory::dead_stores),
         ("aliases", memory::aliases),
         ("overlapping", memory::overlapping),
@@ -600,11 +593,16 @@ fn programs_for_the_calculator() {
                 // Too big for the calculator's memory if hardly optimised.
                 if kind == "optimised" {
                     scope.spawn(move || arguments(root, libs, opt_level));
+                    for stack in [1700, 1712, 1724] {
+                        scope.spawn(move || overflow(libs, opt_level, stack));
+                    }
                     interactive(libs, opt_level);
                     let text = "Run 1, 16 checks\nAll OK";
                     assert_eq!(check("math", &[]), output(text));
                 }
                 assert_eq!(check("exit", &[]), output("exit works"));
+                let text = "1 to 20: 210\npanicked: stack overflow";
+                assert_eq!(check("overflow", &[]), output(text));
                 let text = "Before the bad index\npanicked: overflow, bad index or similar";
                 assert_eq!(check("index", &[]), output(text));
                 let text = check("message", &[]);
@@ -618,6 +616,62 @@ fn programs_for_the_calculator() {
             });
         }
     });
+}
+
+/// Goes deeper and deeper. At every depth, the program must either work or notice that
+/// the stack is full. It may never overwrite anything.
+fn overflow(libs: &Path, opt_level: &str, stack: u32) {
+    let name = format!("deep-{stack}");
+    let number = |n: u32| hp48::Object::Real(Real::new(n.into(), 0).unwrap().to_bits());
+    let args = [
+        "--cfg=case=\"deep\"",
+        &format!("-Clink-arg=--stack={stack}"),
+        // Just enough, so that the program's data is right below.
+        "-Clink-arg=--output=65",
+    ];
+    let first = [number(0), number(0)];
+    let source = fixture("program");
+    let look = &mut |_: &hp48::Display| ();
+    run_interactive(libs, opt_level, &source, &name, &args, &first, &[], look);
+    let file = std::fs::read(libs.join(format!("{name}.hp48"))).unwrap();
+    let object = hp48::object(&file).unwrap();
+    for what in 0..8 {
+        let mut works = 0;
+        let mut fails = 0;
+        for depth in 0..60 {
+            let args = [number(what), number(depth)];
+            let run = hp48::run_with(&object, 0x81001, 100_000_000, &args, &[], look).unwrap();
+            assert!(run.return_levels <= hp48::MAX_RETURN_LEVELS);
+            let Some(hp48::Object::Text(text)) = run.stack.last() else {
+                panic!("no text: {:?}", run.stack);
+            };
+            let text = String::from_utf8(text.clone()).unwrap();
+            let start = "0123456789012345678901234567890123456789 ";
+            // These print the number down there.
+            let result = match what {
+                4 | 7 => (1..=depth).fold(1000, |x, n| x ^ n),
+                _ => 1000,
+            };
+            if run.stack.len() == 1 {
+                assert_eq!(text, format!("{start}{result}"), "{what} {depth}");
+                assert_eq!(fails, 0, "{what} {depth}: less was too much");
+                works += 1;
+            } else {
+                assert_eq!(
+                    text,
+                    format!("{start}panicked: stack overflow"),
+                    "{what} {depth}"
+                );
+                assert_eq!(run.stack[..2], args);
+                fails += 1;
+            }
+        }
+        println!("{name} {what}: {works} work, {fails} do not");
+        assert!(
+            works > 0 && fails > 0,
+            "{what}: {works} work, {fails} do not"
+        );
+    }
 }
 
 /// Draws slowly, but so simply that it must be right.
@@ -830,6 +884,7 @@ fn interactive(libs: &Path, opt_level: &str) {
 }
 
 /// Real numbers for the calculator, which are the same here.
+#[allow(dead_code)]
 #[path = "../../hp48-rt/src/real.rs"]
 mod real;
 
@@ -896,7 +951,7 @@ fn real_numbers() {
 
 /// Programs that take arguments from the calculator's stack and leave results.
 fn arguments(root: &Path, libs: &Path, opt_level: &str) {
-    use hp48::Object::{Other, Real as Number, Text};
+    use hp48::Object::{Complex, Hex, List, Other, Real as Number, Text};
     let run = |source: &Path, case: &str, args: &[&str], stack: &[_]| {
         let cfg = format!("--cfg=case=\"{case}\"");
         let args: Vec<_> = [cfg.as_str()].iter().chain(args).copied().collect();
@@ -914,14 +969,14 @@ fn arguments(root: &Path, libs: &Path, opt_level: &str) {
     };
     let text = |text: &str| Text(text.into());
     let number = |mantissa, exponent| Number(Real::new(mantissa, exponent).unwrap().to_bits());
-    // The highest nibble of a prolog is part of the address, too.
-    let list = Other(0x02A74);
+    // Library data.
+    let other = Other(0x02B88);
 
     let source = &fixture("stack");
     let (a, b) = (number(-314_159, -5), number(1, -499));
-    let stack = [a.clone(), text("abc"), list.clone(), text(""), b.clone()];
+    let stack = [a.clone(), text("abc"), other.clone(), text(""), b.clone()];
     let left = run(source, "all", &[], &stack).stack;
-    let printed = "4 1E-499\n3 Ok(\"\")\n2 something else\n1 Ok(\"abc\")\n0 -3.14159\n";
+    let printed = "4 1E-499\n3 Ok(\"\")\n2 something else false\n1 Ok(\"abc\")\n0 -3.14159\n";
     assert_eq!(
         left,
         [b.clone(), text(""), text("abc"), a.clone(), text(printed)]
@@ -930,12 +985,12 @@ fn arguments(root: &Path, libs: &Path, opt_level: &str) {
     assert_eq!(run(source, "all", &[], &[]).stack, []);
 
     // Others keep what is not theirs.
-    let stack = [list.clone(), a.clone()];
+    let stack = [other.clone(), a.clone()];
     let numbers = [2, 1, 0].map(|n| number(n, 0));
-    let expected: Vec<_> = [list.clone()].into_iter().chain(numbers).collect();
+    let expected: Vec<_> = [other.clone()].into_iter().chain(numbers).collect();
     assert_eq!(run(source, "silent", &[], &stack).stack, expected);
 
-    let expected = |message: &str| [list.clone(), a.clone(), text(message)];
+    let expected = |message: &str| [other.clone(), a.clone(), text(message)];
     let left = run(source, "panic", &[], &stack).stack;
     let Some(Text(message)) = left.last() else {
         panic!("{left:?}");
@@ -955,16 +1010,115 @@ fn arguments(root: &Path, libs: &Path, opt_level: &str) {
         assert_eq!(left, expected, "{size}");
     }
 
+    let numbers = [number(-314_159, -5), number(35, -1)];
+    let left = run(source, "real", &[], &numbers).stack;
+    let results = [(35_841, -5), (-664_159, -5), (1_887_155, -6)].map(|(m, e)| number(m, e));
+    let mut expected = results.to_vec();
+    expected.push(number(-897_597_142_857, -12));
+    expected.push(text("Less false 3.5 None None 0 1.87082869339 None"));
+    assert_eq!(left, expected);
+    let left = run(source, "real", &[], &[number(5, 0), number(1, 0)]).stack;
+    assert_eq!(left[..2], [number(5, 0), number(1, 0)]);
+    let Some(Text(message)) = left.last() else {
+        panic!("{left:?}");
+    };
+    assert!(message.ends_with(b"the real number is too large"));
+
+    let example = |name: &str| root.join(format!("examples/stack/src/bin/{name}.rs"));
+    let bits = |mantissa, exponent| Real::new(mantissa, exponent).unwrap().to_bits();
+    let complex = Complex(bits(15, -1), bits(-2, 0));
+    let hex = |digits: &[u8]| Hex(digits.to_vec());
+    for (object, printed) in [
+        (complex.clone(), "(1.5,-2) "),
+        (hex(&[]), "0h "),
+        (hex(&[0xF, 1]), "1Fh "),
+        (hex(&[7; 16]), "7777777777777777h "),
+        (List(vec![number(25, -1)]), "[ 2.5 ] "),
+    ] {
+        let left = run(source, "types", &[], std::slice::from_ref(&object)).stack;
+        // Binary integers get all their digits.
+        let expected = match &object {
+            Hex(digits) => {
+                let mut digits = digits.clone();
+                digits.resize(16, 0);
+                Hex(digits)
+            }
+            other => other.clone(),
+        };
+        assert_eq!(left[0], expected);
+        assert_eq!(left.last(), Some(&text(printed)));
+    }
+    let inner = List(vec![text("xy"), number(-9, 0), List(vec![])]);
+    let elements = [
+        // These two are in ROM.
+        number(1, 0),
+        number(0, 0),
+        number(10, 0),
+        other.clone(),
+        // Not a binary integer.
+        hex(&[3; 20]),
+        inner.clone(),
+        complex.clone(),
+        hex(&[0xA; 16]),
+        text(""),
+    ];
+    let list = List(elements.to_vec());
+    let left = run(source, "types", &[], &[a.clone(), list.clone()]).stack;
+    let mut supported = elements[1..].to_vec();
+    supported.drain(2..4);
+    let digits: Vec<_> = (0..16).collect();
+    let mixed = vec![
+        text("abc"),
+        number(1, 0),
+        Complex(bits(1, 0), bits(-1, 0)),
+        hex(&digits),
+        List(supported),
+        List(vec![]),
+    ];
+    let printed = "[ 1 0 10 ? ? [ xy -9 [ ] ] (1.5,-2) AAAAAAAAAAAAAAAAh  ] ";
+    let expected = [
+        a.clone(),
+        list,
+        List(elements[1..].to_vec()),
+        number(1, 0),
+        List(mixed),
+        text(printed),
+    ];
+    assert_eq!(left, expected);
+    let left = run(
+        &example("sort"),
+        "sort",
+        &[],
+        &[List([3, 1, 20, -4, 1].map(|n| number(n, 0)).to_vec())],
+    );
+    let sorted = [-4, 1, 1, 3, 20].map(|n| number(n, 0));
+    assert_eq!(left.stack, [List(sorted.to_vec())]);
+
     // An argument, but not enough memory: the stack stays as it is.
     let much = "-Clink-arg=--stack=130000";
     let nothing = run(source, "silent", &[much], &stack);
     assert_eq!(nothing.outcome, hp48::Outcome::NoMemory);
 
-    let example = |name: &str| root.join(format!("examples/stack/src/bin/{name}.rs"));
     for (from, to) in [(0, 2), (2, 3), (89, 97), (9_999, 10_007)] {
         let left = run(&example("prime"), "prime", &[], &[number(from, 0)]).stack;
         assert_eq!(left, [number(to, 0)]);
     }
+    let numbers = [(1, 0), (25, -1), (-3, 0), (1, 1)].map(|(m, e)| number(m, e));
+    let left = run(&example("average"), "average", &[], &numbers).stack;
+    assert_eq!(left, [number(2_625, -3)]);
+    // Half of 2.82842712475, rounded. The square root of 2 itself ends in 7.
+    let half = 141_421_356_238;
+    for (numbers, expected) in [
+        ([2, -3, -35], [(5, 0), (-35, -1)]),
+        ([1, 0, -2], [(half, -11), (-half, -11)]),
+    ] {
+        let numbers = numbers.map(|n| number(n, 0));
+        let left = run(&example("quadratic"), "quadratic", &[], &numbers).stack;
+        assert_eq!(left, expected.map(|(m, e)| number(m, e)));
+    }
+    let numbers = [1, 0, 1].map(|n| number(n, 0));
+    let left = run(&example("quadratic"), "quadratic", &[], &numbers).stack;
+    assert_eq!(left.len(), 4);
     let template = root.join("template/src/main.rs");
     let left = run(&template, "template", &[], &[number(-12, 0)]).stack;
     assert_eq!(left, [number(144, 0)]);

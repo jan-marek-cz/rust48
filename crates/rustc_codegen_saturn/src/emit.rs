@@ -2,10 +2,10 @@
 //!
 //! Register use: A and C hold operands, B is scratch, D is scratch that memory
 //! accesses destroy. R0 and R1 are scratch within one operation, R1 also within
-//! one memory access. R2 and R3 hold locals, and only calls change them. R4 stays
-//! unused, because no source says whether interrupts keep it. D1 is the stack
-//! pointer, and D0 points to other memory. P is 0 between operations. Values are
-//! zero-extended to 64 bits.
+//! one memory access. R2 and R3 hold locals, and only calls change them. Where
+//! they hold none, long copies use them, too. R4 stays unused, because no source
+//! says whether interrupts keep it. D1 is the stack pointer, and D0 points to
+//! other memory. P is 0 between operations. Values are zero-extended to 64 bits.
 //!
 //! The emitter remembers which values A and C hold, so that loading them again
 //! is free. All code goes through `op`, which forgets what an instruction
@@ -13,6 +13,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Write};
+
+use saturn_asm::hp48::SMALL_FRAME;
 
 /// Frame offsets from here on belong to locals without a slot, which only exist
 /// in registers. If one has to be loaded after all, it goes to `spilled`: the
@@ -75,6 +77,22 @@ impl State {
     }
 }
 
+/// How a function starts.
+#[derive(Default)]
+pub struct Entry {
+    /// The size of its frame, with arguments and result.
+    pub frame: i64,
+    /// Where D1 points then.
+    pub return_slot: i64,
+    /// Whether to save the return address there. Functions that call others have to:
+    /// it comes on the hardware stack, which has only 8 levels, and interrupts need
+    /// some of them.
+    pub save: bool,
+    /// Whether it can call something that calls it again, so that it has to check
+    /// for stack overflow.
+    pub check: bool,
+}
+
 #[derive(Default)]
 pub struct Emitter {
     text: String,
@@ -90,6 +108,12 @@ pub struct Emitter {
     /// The same, during the current statement.
     exposed_now: Vec<(i64, i64)>,
     pub spilled: BTreeSet<i64>,
+    /// The lowest frame offset that the code uses. It is negative if it calls others,
+    /// whose arguments are below the frame.
+    lowest: i64,
+    entry: Entry,
+    /// How many of the registers for locals this function uses, the first ones.
+    pub homes: usize,
     labels: usize,
     /// The approximate size of the code in nibbles, for choosing between ways to
     /// write the same.
@@ -175,7 +199,27 @@ fn range((offset, bytes): (i64, u64)) -> (i64, i64) {
 impl Emitter {
     /// The code, and the shared routines that it needs.
     pub fn finish(self) -> (String, BTreeMap<String, String>) {
-        (self.text, self.shared)
+        let Entry {
+            frame,
+            return_slot,
+            save,
+            check,
+        } = self.entry;
+        // How far it goes below D1.
+        let need = return_slot - self.lowest;
+        let small = i64::from(SMALL_FRAME);
+        // The routines are in `enter.s`.
+        let large = |name| format!(" LC(5) #{need:X}\n .call {name}\n");
+        let start = if save && need <= small {
+            " .call __ferrosat_enter\n".into()
+        } else if save {
+            large("__ferrosat_enter_large")
+        } else if check || frame - self.lowest > small {
+            large("__ferrosat_check")
+        } else {
+            String::new()
+        };
+        (start + &self.text, self.shared)
     }
 
     /// Emits an instruction, and forgets what it overwrites.
@@ -278,21 +322,23 @@ impl Emitter {
         self.c_free && slots.iter().all(|slot| slot.0 < VIRTUAL)
     }
 
-    /// Starts a function, with D1 at `return_slot`. Functions that call others
-    /// have to `save` their return address there: it comes on the hardware
-    /// stack, which has only 8 levels, and interrupts need some of them.
-    pub fn enter(&mut self, return_slot: i64, save: bool) {
-        self.state.cursor = return_slot;
-        if save {
-            self.ops(&["C=RSTK", "DAT1=C A"]);
-        }
+    /// Starts a function. `finish` writes the code for that, when it is known how
+    /// much stack the function needs.
+    pub fn enter(&mut self, entry: Entry) {
+        self.state.cursor = entry.return_slot;
+        self.entry = entry;
+    }
+
+    /// Notes that the code uses the stack down to this frame offset.
+    pub fn reach(&mut self, offset: i64) {
+        self.lowest = self.lowest.min(offset);
     }
 
     /// Undoes `enter` and returns.
-    pub fn leave(&mut self, return_slot: i64, saved: bool) {
+    pub fn leave(&mut self) {
         self.new_statement();
-        self.seek(return_slot, Some(Reg::C));
-        if saved {
+        self.seek(self.entry.return_slot, Some(Reg::C));
+        if self.entry.save {
             self.ops(&["C=DAT1 A", "RSTK=C"]);
         }
         self.op("RTN");
@@ -311,6 +357,7 @@ impl Emitter {
     /// Points D1 at a frame offset. `dead` can be overwritten.
     pub fn seek(&mut self, offset: i64, dead: Option<Reg>) {
         assert!(offset < VIRTUAL, "this local has no slot");
+        self.reach(offset);
         let c = self.c_is_free();
         let dead = if c { Some(Reg::C) } else { dead };
         if offset != self.state.cursor {
@@ -560,6 +607,8 @@ impl Emitter {
         let (Some(low), Some(high)) = (self.held(from, 4), self.held(from + 8, 4)) else {
             return false;
         };
+        // On the way to the first one, C may not be overwritten if it has the other.
+        self.c_free &= low != Reg::C;
         self.store(high, to + 8, 4);
         self.store(low, to, 4);
         true
@@ -581,14 +630,19 @@ impl Emitter {
             !self.store_halves(from, to, bytes)
         });
         let far = |(from, to, _): &(i64, i64, u64)| *to < VIRTUAL && (from - to).abs() > 16;
-        let batch = if copies.iter().all(far) { 6 } else { 2 };
+        let free = &["R0", "R1", "R3", "R2"][..4 - self.homes];
+        let batch = if copies.iter().all(far) {
+            free.len() + 2
+        } else {
+            2
+        };
         for batch in copies.chunks(batch) {
             let scratch = batch.len().saturating_sub(2);
             for (i, &(from, to, bytes)) in batch.iter().enumerate() {
                 let reg = if i == scratch + 1 { Reg::C } else { Reg::A };
                 self.load_frame(reg, from, bytes, to >= VIRTUAL);
                 if i < scratch {
-                    self.op(format_args!("R{i}=A"));
+                    self.op(format_args!("{}=A", free[i]));
                 }
             }
             for (i, &(_, to, bytes)) in batch.iter().enumerate().skip(scratch) {
@@ -598,7 +652,7 @@ impl Emitter {
             // In the opposite order, because D1 is at the last one's end now.
             for (i, &(_, to, bytes)) in batch.iter().enumerate().take(scratch).rev() {
                 self.c_free = true;
-                self.op(format_args!("A=R{i}"));
+                self.op(format_args!("A={}", free[i]));
                 self.store(Reg::A, to, bytes);
             }
         }
@@ -755,6 +809,149 @@ impl Emitter {
         if bytes < 8 {
             self.op("P= 0");
         }
+    }
+
+    /// `A = A * C` for 64 bits, and C = 1 if that overflowed, else 0. Destroys B,
+    /// D, and R0 if `signed`.
+    pub fn multiply_overflowing(&mut self, signed: bool) {
+        let name = if signed { "signed" } else { "unsigned" };
+        self.call_shared(&format!("multiply_overflowing_{name}"), |out| {
+            if signed {
+                // Multiply the absolute values. R0 gets the sign of the result.
+                out.op("R0=A");
+                out.xor_field("S");
+                out.op("AR0EX");
+                out.negate_if(Reg::A, Reg::A);
+                out.negate_if(Reg::C, Reg::C);
+            }
+            out.count_overflows();
+            if signed {
+                let [positive, overflow, fine] = [(); 3].map(|()| out.new_label());
+                out.ops(&["C=R0", "C=C+C W"]);
+                out.op(format_args!("GONC {positive}"));
+                out.op("A=-A W");
+                out.branch_if("?A=0 W", &fine);
+                out.ops(&["C=A W", "C=C+C W"]);
+                out.op(format_args!("GONC {overflow}"));
+                out.op(format_args!("GOTO {fine}"));
+                out.label(&positive);
+                out.ops(&["C=A W", "C=C+C W"]);
+                out.op(format_args!("GONC {fine}"));
+                out.label(&overflow);
+                out.op("D=D+1 B");
+                out.label(&fine);
+            }
+            let end = out.new_label();
+            out.op("C=0 W");
+            out.branch_if("?D=0 B", &end);
+            out.op("C=C+1 A");
+            out.label(&end);
+        });
+        self.assume_clean(Reg::C, 1);
+    }
+
+    /// `A = A * C`, unsigned. The low byte of D is 0 if that did not overflow.
+    fn count_overflows(&mut self) {
+        let [ordered, again, skip, end] = [(); 4].map(|()| self.new_label());
+        // The loop runs once for every bit of C, so that should be the smaller one.
+        self.branch_if("?A>=C W", &ordered);
+        self.op("ACEX W");
+        self.label(&ordered);
+        self.ops(&["B=A W", "A=0 W", "D=0 W"]);
+        self.branch_if("?C=0 W", &end);
+        self.label(&again);
+        self.ops(&["SB=0", "CSRB"]);
+        self.branch_if("?SB=0", &skip);
+        self.op("A=A+B W");
+        self.op(format_args!("GONC {skip}"));
+        self.op("D=D+1 B");
+        self.label(&skip);
+        self.branch_if("?C=0 W", &end);
+        // C is not 0, so B will be added again, at least once. If it loses a bit
+        // here, that is an overflow. D counts up to 128 of them.
+        self.op("B=B+B W");
+        self.op(format_args!("GONC {again}"));
+        self.op("D=D+1 B");
+        self.op(format_args!("GOTO {again}"));
+        self.label(&end);
+    }
+
+    /// `A = A op C` for unsigned numbers of `bytes` bytes, or the nearest limit if
+    /// that overflows.
+    pub fn saturating(&mut self, op: char, bytes: u64) {
+        let clean = self.is_clean(Reg::A, bytes);
+        let name = if op == '+' { "add" } else { "subtract" };
+        self.call_shared(&format!("saturating_{name}{bytes}"), |out| {
+            let end = out.new_label();
+            out.op(format_args!("P= {}", 2 * bytes - 1));
+            out.op(format_args!("A=A{op}C WP"));
+            out.op(format_args!("GONC {end}"));
+            out.op("A=0 WP");
+            if op == '+' {
+                out.op("A=A-1 WP");
+            }
+            out.label(&end);
+            out.op("P= 0");
+        });
+        if clean {
+            self.assume_clean(Reg::A, bytes);
+        }
+    }
+
+    /// If C is not 0, a signed operation has overflowed. Then this replaces its
+    /// wrapped result in A by the limit on the other side.
+    pub fn saturate_signed(&mut self, bytes: u64) {
+        let clean = self.is_clean(Reg::A, bytes);
+        self.call_shared(&format!("saturate{bytes}"), |out| {
+            let [end, lowest, flip] = [(); 3].map(|()| out.new_label());
+            out.branch_if("?C=0 B", &end);
+            out.op(format_args!("P= {}", 2 * bytes - 1));
+            out.op("A=A+A WP");
+            out.op(format_args!("GONC {lowest}"));
+            out.ops(&["A=0 WP", "A=A-1 WP"]);
+            out.op(format_args!("GOTO {flip}"));
+            out.label(&lowest);
+            out.op("A=0 WP");
+            out.label(&flip);
+            out.ops(&["LC(1) 8", "A=A+C P", "P= 0"]);
+            out.label(&end);
+        });
+        if clean {
+            self.assume_clean(Reg::A, bytes);
+        }
+    }
+
+    /// Sets C to the bytes of A, a number of `bytes` bytes, in reverse order.
+    /// Destroys A.
+    pub fn swap_bytes(&mut self, bytes: u64) {
+        // P counts up to 16, where it becomes 0 and sets carry.
+        self.op(format_args!("P= {}", 16 - bytes));
+        self.call_shared("swap_bytes", |out| {
+            let again = out.new_label();
+            out.op("C=0 W");
+            out.label(&again);
+            out.ops(&["CSL W", "CSL W", "C=A B", "ASR W", "ASR W", "P=P+1"]);
+            out.op(format_args!("GONC {again}"));
+        });
+        self.assume_clean(Reg::C, bytes);
+    }
+
+    /// The same for bits. Destroys B, too.
+    pub fn reverse_bits(&mut self, bytes: u64) {
+        self.const_c(8 * bytes - 1);
+        self.op("B=C B");
+        self.call_shared("reverse_bits", |out| {
+            let (again, skip) = (out.new_label(), out.new_label());
+            out.op("C=0 W");
+            out.label(&again);
+            out.ops(&["C=C+C W", "SB=0", "ASRB"]);
+            out.branch_if("?SB=0", &skip);
+            out.op("C=C+1 B");
+            out.label(&skip);
+            out.op("B=B-1 B");
+            out.op(format_args!("GONC {again}"));
+        });
+        self.assume_clean(Reg::C, bytes);
     }
 
     /// Sets C to the number of bits set in A, destroying A.

@@ -175,6 +175,43 @@ nokey:
  D1=D1- 8
  RTN
 *
+* fn __hp48_poke(address: u32, value: u64, count: u32)
+* Writes the lowest nibbles of the value, from 1 to 16.
+.global __hp48_poke
+ D1=D1- 8
+ C=DAT1 A
+ D0=C
+ D1=D1- 16
+ A=DAT1 W
+ D1=D1- 8
+ C=DAT1 A
+ D1=D1+ 16
+ D1=D1+ 16
+ C=C-1 A
+ P=C 0
+ DAT0=A WP
+ P= 0
+ RTN
+*
+* fn __hp48_skip(object: u32) -> u32
+* The address after an object. The ROM routine needs three levels of the return stack.
+.global __hp48_skip
+ C=RSTK
+ DAT1=C A
+ D1=D1- 8
+ A=DAT1 A
+ D0=A
+ D1=D1+ 8
+ GOSBVL #{SKIPOB}
+ A=0 W
+ AD0EX
+ D1=D1+ 8
+ DAT1=A 8
+ D1=D1- 8
+ C=DAT1 A
+ RSTK=C
+ RTN
+*
 * fn __hp48_held() -> u64
 * A bit for every key that is down, as the system last saw it.
 .global __hp48_held

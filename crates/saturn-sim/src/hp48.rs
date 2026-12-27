@@ -7,9 +7,9 @@
 
 use saturn_asm::hp48::{
     ADDR_ADISP, ADDR_ATTNFLG, ADDR_KEYBUFFER, ADDR_KEYSTATE, ATTNFLGCLR, CLR_DA1_IS_STAT,
-    CLR_DAS_OK, DEPTH, DOBINT, DOCODE, DOCOL, DOCSTR, DOREAL, ERRJMP, ERRSET, ERRTRAP, FLUSHKEYS,
-    GARBAGE, GET_TIME, GETPTR, GETTEMP, GP_PUSH_A, GPMEMERR, HEADER, IRAM, MAKE_N, POP_NUMBER,
-    RECLAIMDISP, SAVPTR, SEMI, SHRINK, TURNMENUOFF,
+    CLR_DAS_OK, DEPTH, DOBINT, DOCMP, DOCODE, DOCOL, DOCSTR, DOHSTR, DOLIST, DOREAL, ERRJMP,
+    ERRSET, ERRTRAP, FLUSHKEYS, GARBAGE, GET_TIME, GETPTR, GETTEMP, GP_PUSH_A, GPMEMERR, HEADER,
+    IRAM, MAKE_N, POP_NUMBER, RECLAIMDISP, SAVPTR, SEMI, SHRINK, SKIPOB, TURNMENUOFF,
 };
 use saturn_asm::{Ptr, Reg};
 
@@ -29,8 +29,13 @@ pub enum Outcome {
 pub enum Object {
     /// The lowest nibble is the first one in memory.
     Real(u64),
+    /// The real and the imaginary part.
+    Complex(u64, u64),
+    /// A binary integer with up to 16 digits, the lowest first.
+    Hex(Vec<u8>),
     Text(Vec<u8>),
-    /// Of any other type, with the address of its prolog.
+    List(Vec<Object>),
+    /// Of any other type that has a length, with the address of its prolog.
     Other(u32),
 }
 
@@ -152,6 +157,9 @@ pub fn run_with(
     ];
     for (at, value) in pointers {
         cpu.mem.write(at, 5, value.into());
+    }
+    for (at, bits) in (SMALL_NUMBERS..).step_by(21).zip(small_numbers()) {
+        store(&mut cpu, at, &Object::Real(bits));
     }
     let mut machine = Machine {
         cpu,
@@ -455,6 +463,7 @@ impl Machine<'_> {
         self.rom.state[0] += 5;
         self.rom.check_registers(&self.cpu);
         assert_eq!(self.cpu.p, 0);
+        assert!(!self.cpu.decimal, "RPL would crash");
         Ok(Some(next))
     }
 }
@@ -462,6 +471,15 @@ impl Machine<'_> {
 /// How many pointers fit between the stacks.
 fn free(top: u32, return_stack: u32) -> u32 {
     (top - return_stack) / 5
+}
+
+/// Where ROM has the numbers from 0 to 9, and after them those from -1 to -9.
+const SMALL_NUMBERS: u32 = 0x2A2B4;
+
+/// The numbers at `SMALL_NUMBERS`, in this order.
+fn small_numbers() -> impl Iterator<Item = u64> {
+    let positive = (0..10).map(|n| n << 56);
+    positive.chain((1..10).map(|n| 9 << 60 | n << 56))
 }
 
 /// Writes an object, and returns the address after it.
@@ -473,6 +491,20 @@ fn store(cpu: &mut Cpu, at: u32, object: &Object) -> u32 {
             mem.write(at + 5, 16, *value);
             at + 21
         }
+        Object::Complex(real, imaginary) => {
+            mem.write(at, 5, DOCMP.into());
+            mem.write(at + 5, 16, *real);
+            mem.write(at + 21, 16, *imaginary);
+            at + 37
+        }
+        Object::Hex(digits) => {
+            mem.write(at, 5, DOHSTR.into());
+            mem.write(at + 5, 5, digits.len() as u64 + 5);
+            (at + 10..)
+                .zip(digits)
+                .for_each(|(at, digit)| mem.set_nibble(at, *digit));
+            at + 10 + digits.len() as u32
+        }
         Object::Text(text) => {
             mem.write(at, 5, DOCSTR.into());
             mem.write(at + 5, 5, 2 * text.len() as u64 + 5);
@@ -481,24 +513,91 @@ fn store(cpu: &mut Cpu, at: u32, object: &Object) -> u32 {
             }
             at + 10 + 2 * text.len() as u32
         }
+        Object::List(elements) => {
+            mem.write(at, 5, DOLIST.into());
+            let mut at = at + 5;
+            for element in elements {
+                let small = match element {
+                    Object::Real(bits) => small_numbers().position(|small| small == *bits),
+                    _ => None,
+                };
+                // Like the calculator does it, only the address of what is in ROM.
+                at = if let Some(index) = small {
+                    cpu.mem
+                        .write(at, 5, u64::from(SMALL_NUMBERS) + 21 * index as u64);
+                    at + 5
+                } else {
+                    store(cpu, at, element)
+                };
+            }
+            cpu.mem.write(at, 5, SEMI.into());
+            at + 5
+        }
         Object::Other(prolog) => {
             mem.write(at, 5, u64::from(*prolog));
+            mem.write(at + 5, 5, 5);
             at + 10
         }
     }
 }
 
 fn load(cpu: &Cpu, at: u32) -> Object {
+    load_with_end(cpu, at).0
+}
+
+/// Also returns the address after the object.
+fn load_with_end(cpu: &Cpu, at: u32) -> (Object, u32) {
     let mem = &cpu.mem;
+    let length = || mem.read(at + 5, 5) as u32 - 5;
     match mem.read(at, 5) as u32 {
-        DOREAL => Object::Real(mem.read(at + 5, 16)),
-        DOCSTR => {
-            let length = mem.read(at + 5, 5) as u32 - 5;
-            assert!(length.is_multiple_of(2));
-            let bytes = (at + 10..).step_by(2).take(length as usize / 2);
-            Object::Text(bytes.map(|at| mem.read(at, 2) as u8).collect())
+        DOREAL => (Object::Real(mem.read(at + 5, 16)), at + 21),
+        DOCMP => {
+            let [real, imaginary] = [at + 5, at + 21].map(|at| mem.read(at, 16));
+            (Object::Complex(real, imaginary), at + 37)
         }
-        prolog => Object::Other(prolog),
+        DOHSTR => {
+            let end = at + 10 + length();
+            (
+                Object::Hex((at + 10..end).map(|at| mem.nibble(at)).collect()),
+                end,
+            )
+        }
+        DOCSTR => {
+            let end = at + 10 + length();
+            assert!(length().is_multiple_of(2));
+            let bytes = (at + 10..end).step_by(2);
+            (
+                Object::Text(bytes.map(|at| mem.read(at, 2) as u8).collect()),
+                end,
+            )
+        }
+        DOLIST => {
+            let mut elements = Vec::new();
+            let mut at = at + 5;
+            loop {
+                let first = mem.read(at, 5) as u32;
+                if first == SEMI {
+                    return (Object::List(elements), at + 5);
+                }
+                let numbers = SMALL_NUMBERS..SMALL_NUMBERS + 19 * 21;
+                let element;
+                (element, at) = if numbers.contains(&first) {
+                    (load(cpu, first), at + 5)
+                } else {
+                    load_with_end(cpu, at)
+                };
+                elements.push(element);
+            }
+        }
+        prolog => {
+            // Those that tests use have a length.
+            assert_eq!(
+                length(),
+                0,
+                "an object at {at:05X} with the prolog {prolog:05X}"
+            );
+            (Object::Other(prolog), at + 10)
+        }
     }
 }
 
@@ -568,6 +667,7 @@ impl Rom {
     /// Imitates the routine at the program counter. Returns false for an error.
     fn call(&mut self, cpu: &mut Cpu) -> bool {
         assert_eq!(cpu.p, 0, "ROM routines expect P = 0");
+        assert!(!cpu.decimal, "ROM routines expect hexadecimal mode");
         let all = [Reg::A, Reg::B, Reg::C, Reg::D];
         match cpu.pc {
             SAVPTR => {
@@ -598,6 +698,13 @@ impl Rom {
                 spoil(cpu, &[Reg::C], &[]);
                 self.load_registers(cpu);
                 set(cpu, Reg::A, number);
+            }
+            SKIPOB => {
+                assert!(cpu.rstk.depth() <= MAX_RETURN_LEVELS - 2);
+                let end = load_with_end(cpu, cpu.ptr(Ptr::D0)).1;
+                spoil(cpu, &[Reg::A, Reg::C], &[]);
+                cpu.ptrs[Ptr::D0 as usize] = end;
+                cpu.st ^= 2;
             }
             GPMEMERR => {
                 assert!(self.saved, "SAVPTR comes first");

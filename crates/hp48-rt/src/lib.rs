@@ -128,6 +128,13 @@ extern "C" fn __hp48_panicked() -> ! {
     fail()
 }
 
+/// Functions that find the stack full end here, with an empty one.
+#[unsafe(no_mangle)]
+extern "C" fn __hp48_overflowed() -> ! {
+    Output.write_bytes(b"panicked: stack overflow");
+    fail()
+}
+
 /// Panics inside `core` end here. Those that blame the caller, like `unwrap`, do
 /// not: they still have a message and a location.
 #[unsafe(no_mangle)]

@@ -78,7 +78,12 @@ directory, for example `core/src/str/mod.rs`.
 - There is no indirect GOSUB. A call through a pointer calls a `PC=C`.
 - `#[track_caller]` functions get a pointer to the location as a hidden last
   argument. Closures get the fields of their argument tuple one by one.
-- Nothing checks for stack overflow yet.
+- Every function that calls others checks for stack overflow first. The routine for
+  that also saves the return address, so the check takes about 1 to 3 % more code and
+  at most 3 % more time in the examples (see `enter.s`). Functions that need more than
+  64 bytes say how much. Small ones that call nothing do not check, and the stack has
+  128 bytes below its limit for them. An overflow is a panic that starts again at the
+  top of the stack, because nobody returns. The arguments of a program stay.
 - `extern "C"` means the same convention: the HP 48 has no platform C ABI, and
   rustc panics if asked for one on an unknown architecture (see `abi.rs`).
 
@@ -133,7 +138,7 @@ fix the backend, run the tests, and commit all of it together.
 
 These work: calls, recursion of any depth, function pointers, closures, trait
 objects, drops, references, structs, enums, arrays, slices, statics, `panic!`,
-multiplication, division, and linking against rlibs. 3,507 of the 3,564
+arithmetic on integers up to 64 bits, and linking against rlibs. 3,526 of the 3,564
 functions in `core`'s rlib compile, `core::fmt` included.
 
 What is missing is in [TODO.md](TODO.md).
@@ -179,15 +184,26 @@ calculator yet.
   interrupt handler still does all the work. A key that arrives between the look at the
   queue and `SHUTDN` is not lost: the handler schedules an interrupt every 1/16 s
   while a key is down. `Repeat` and `time::pause` do not sleep.
-- `hp48_rt::stack`: arguments and results on the calculator's stack, real numbers and
-  strings. Programs that use it get a different loader and exit. RPL's `DEPTH` runs
+- `hp48_rt::stack`: arguments and results on the calculator's stack: real and
+  complex numbers, binary integers, strings and lists. Programs that use it get a different loader and exit. RPL's `DEPTH` runs
   before the program. Objects are only taken off the stack at the end, and not after a
   panic. Results wait in the output buffer as complete objects, and the exit code
   copies each into memory of its own. That needs the large string to stay where it is,
   so the loader first checks that there is so much memory that no garbage collection
   can happen. Without output, these programs leave no empty string.
+  In a list, an element is either an object or the address of one in ROM, which the
+  first 5 nibbles tell. ROM's `SKIPOB` finds the end of an object, so a list may
+  contain types that `Object` has no variant for. To build a list, its iterator runs
+  twice: first for the size, then to write the elements where they stay.
 - `hp48_rt::Real` holds the calculator's real numbers: 12 decimal digits. It converts
-  to and from integers with a power of 10, and prints. It has no arithmetic.
+  to and from integers with a power of 10, prints, compares and computes. `+`, `-`, `*`,
+  `/` and `sqrt` are routines of our own in the CPU's decimal mode, see `real.s`. Entries for
+  ROM routines exist, but they do not say how much of the return stack these need, and
+  the one that rounds can jump to the system's error handling. On average, an addition
+  takes 970 cycles, a multiplication 2,280, a division 3,120 and a square
+  root 3,380. That is 0.2 to 0.9 ms.
+  Results exactly in the middle are rounded away from zero. In Emu48 with a real ROM, the
+  calculator's own `+` gave the same for 1 + 5E-12 and 1.00000000001 + 5E-12.
 - The simulator has a keyboard, a display and a clock for tests. `examples/draw`,
   which uses all three, also works in Emu48 with a real ROM.
 
