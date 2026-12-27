@@ -3,7 +3,8 @@
 Experimental Rust compiler backend for the HP Saturn CPU (HP 48G/G+/GX).
 
 The goal is to compile a `no_std` subset of Rust to machine code that runs on a
-real HP 48G+. See [docs/PLAN.md](docs/PLAN.md) for the design and current status.
+real HP 48G+. See [docs/DESIGN.md](docs/DESIGN.md) for how it works
+and [docs/TODO.md](docs/TODO.md) for what is open.
 
 | Crate | Purpose |
 | --- | --- |
