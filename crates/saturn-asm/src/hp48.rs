@@ -18,6 +18,34 @@ pub const SEMI: u32 = 0x0312B;
 /// The RPL command that collects garbage.
 pub const GARBAGE: u32 = 0x05F42;
 
+// More RPL commands, for programs that use the display or keys.
+/// Runs the next object. If that fails, the one after `ERRTRAP` runs.
+pub const ERRSET: u32 = 0x04E5E;
+pub const ERRTRAP: u32 = 0x04EB8;
+/// Passes the error on.
+pub const ERRJMP: u32 = 0x04ED1;
+/// Forgets keys that were pressed, except ON.
+pub const FLUSHKEYS: u32 = 0x00D71;
+/// Forgets that ON was pressed.
+pub const ATTNFLGCLR: u32 = 0x05068;
+/// Stops the clock in the display.
+pub const CLR_DA1_IS_STAT: u32 = 0x39531;
+/// Shows the text display, clears it, and makes it 131 x 56 pixels.
+pub const RECLAIMDISP: u32 = 0x130AC;
+/// Removes the menu, and makes the text display 131 x 64 pixels.
+pub const TURNMENUOFF: u32 = 0x4E2CF;
+/// Lets the system draw everything again when the program ends.
+pub const CLR_DAS_OK: u32 = 0x39144;
+
+/// Where ROM has the addresses of system variables, for all versions.
+pub const ADDR_ADISP: u32 = 0x1265A + 2;
+pub const ADDR_KEYBUFFER: u32 = 0x047DD + 2;
+pub const ADDR_ATTNFLG: u32 = 0x4226A + 2;
+/// Only the low four nibbles, the fifth is the one of `IRAM`.
+pub const ADDR_KEYSTATE: u32 = 0x00D48 + 2;
+/// Five nibbles, of which the highest is the highest of RAM addresses.
+pub const IRAM: u32 = 0x0011F - 4;
+
 /// Tells the calculator that a file is a binary object. It accepts any version in
 /// place of the A.
 pub const HEADER: &[u8; 8] = b"HPHP48-A";
@@ -45,8 +73,18 @@ impl Default for Memory {
 /// Links a program with a function `main`, and returns an RPL program that runs
 /// it, one nibble per element. That leaves the output on the stack as a string.
 pub fn object(sources: &[&str], memory: Memory) -> Result<Vec<u8>, String> {
+    let runtime = replace(
+        RUNTIME,
+        &[
+            ("{ADISP}", ADDR_ADISP),
+            ("{KEYBUFFER}", ADDR_KEYBUFFER),
+            ("{KEYSTATE}", ADDR_KEYSTATE),
+            ("{ATTNFLG}", ADDR_ATTNFLG),
+            ("{IRAM@}", IRAM),
+        ],
+    );
     let mut sources = sources.to_vec();
-    sources.push(RUNTIME);
+    sources.push(&runtime);
     // The state must be there even if nothing refers to it.
     let program = link(&sources, &["__hp48_start", "__hp48_state"], 0)?;
     let state = program.symbols["__hp48_state"];
@@ -59,37 +97,59 @@ pub fn object(sources: &[&str], memory: Memory) -> Result<Vec<u8>, String> {
     let output = image.len() as u32;
     let end = output + 2 * (memory.output + memory.stack).next_multiple_of(4);
     let replacements = [
-        ("{SAVPTR}", format!("#{SAVPTR:X}")),
-        ("{MAKE$N}", format!("#{MAKE_N:X}")),
-        ("{Shrink$}", format!("#{SHRINK:X}")),
-        ("{GPPushA}", format!("#{GP_PUSH_A:X}")),
+        ("{SAVPTR}", SAVPTR),
+        ("{MAKE$N}", MAKE_N),
+        ("{Shrink$}", SHRINK),
+        ("{GPPushA}", GP_PUSH_A),
         // Up to 15 nibbles are for alignment.
-        ("{total}", format!("{:X}", end + 15)),
-        ("{last_word}", format!("{:X}", words - 1)),
-        ("{state}", format!("{state:X}")),
-        ("{output}", format!("{output:X}")),
+        ("{total}", end + 15),
+        ("{last_word}", words as u32 - 1),
+        ("{state}", state),
+        ("{output}", output),
         // Just below is where a function without a result finds its return address.
-        ("{stack}", format!("{:X}", end - 8)),
-        ("{start}", format!("{:X}", program.symbols["__hp48_start"])),
+        ("{stack}", end - 8),
+        ("{start}", program.symbols["__hp48_start"]),
     ];
-    let mut loader = LOADER.to_owned();
-    for (name, value) in replacements {
-        loader = loader.replace(name, &value);
-    }
+    let loader = replace(LOADER, &replacements);
     let mut code = link(&[&loader], &["loader"], 0)?.nibbles;
     code.extend(image);
     for bytes in [false, true] {
         table(&mut code, &program.relocations, bytes);
     }
 
-    let mut object = Vec::new();
-    push(&mut object, DOCOL);
+    let has = |names: &[&str]| names.iter().any(|n| program.symbols.contains_key(*n));
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    if has(&["__hp48_key", "__hp48_held", "__hp48_cancelled"]) {
+        before.extend([FLUSHKEYS, ATTNFLGCLR]);
+        after.extend([FLUSHKEYS, ATTNFLGCLR]);
+    }
+    if has(&["__hp48_show"]) {
+        before.extend([CLR_DA1_IS_STAT, RECLAIMDISP, TURNMENUOFF]);
+        after.push(CLR_DAS_OK);
+    }
     // Makes room, and keeps MAKE$N from moving this program while it runs.
-    push(&mut object, GARBAGE);
-    push(&mut object, DOCODE);
-    push(&mut object, code.len() as u32 + 5);
+    before.push(GARBAGE);
+
+    let mut object = Vec::new();
+    let mut add = |values: &[u32]| values.iter().for_each(|v| push(&mut object, *v));
+    let clean_up = !after.is_empty();
+    if clean_up {
+        add(&[DOCOL, ERRSET]);
+    }
+    add(&[DOCOL]);
+    add(&before);
+    add(&[DOCODE, code.len() as u32 + 5]);
     object.extend(code);
-    push(&mut object, SEMI);
+    let mut add = |values: &[u32]| values.iter().for_each(|v| push(&mut object, *v));
+    add(&[SEMI]);
+    if clean_up {
+        add(&[ERRTRAP, DOCOL]);
+        add(&after);
+        add(&[ERRJMP, SEMI]);
+        add(&after);
+        add(&[SEMI]);
+    }
     if object.len() >= 1 << 19 {
         return Err("the program is too large for an HP 48".into());
     }
@@ -102,6 +162,15 @@ pub fn file(object: &[u8]) -> Vec<u8> {
         .chunks(2)
         .map(|pair| pair[0] | pair.get(1).map_or(0, |high| high << 4));
     HEADER.iter().copied().chain(bytes).collect()
+}
+
+/// Fills in the numbers for names in braces.
+fn replace(source: &str, replacements: &[(&str, u32)]) -> String {
+    let mut source = source.to_owned();
+    for (name, value) in replacements {
+        source = source.replace(name, &format!("{value:X}"));
+    }
+    source
 }
 
 /// The table that `relocate` in the loader reads.

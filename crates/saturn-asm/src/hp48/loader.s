@@ -5,10 +5,10 @@
 * loads it again. Everything the program needs is one string object, which
 * becomes the result in the end.
 .global loader
- GOSBVL {SAVPTR}
+ GOSBVL #{SAVPTR}
  LC(5) #{total}
 * Does not return if there is not enough memory.
- GOSBVL {MAKE$N}
+ GOSBVL #{MAKE$N}
  P= 0
 * R0: the string. R1: the program in it, aligned to 16 nibbles.
  A=0 W
@@ -129,10 +129,10 @@ moved:
 * Cut off the rest.
  CD1EX
  D0=C
- GOSBVL {Shrink$}
+ GOSBVL #{Shrink$}
  A=R0
 * This also loads the state of RPL. MAKE$N made sure that there is room.
- GOSBVL {GPPushA}
+ GOSBVL #{GPPushA}
  A=DAT0 A
  D0=D0+ 5
  PC=(A)

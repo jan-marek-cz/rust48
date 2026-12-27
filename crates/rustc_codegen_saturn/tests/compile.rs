@@ -467,6 +467,19 @@ fn run_program(
     name: &str,
     args: &[&str],
 ) -> hp48::Run {
+    run_interactive(libs, opt_level, source, name, args, &[], &mut |_| ())
+}
+
+/// The same with keys, and a function that looks at the display.
+fn run_interactive(
+    libs: &Path,
+    opt_level: &str,
+    source: &Path,
+    name: &str,
+    args: &[&str],
+    events: &[(u64, hp48::Event)],
+    look: &mut dyn FnMut(&hp48::Display),
+) -> hp48::Run {
     let out = libs.join(format!("{name}.hp48"));
     run(rustc_for_programs(libs)
         .args([
@@ -480,7 +493,8 @@ fn run_program(
         .arg(&out)
         .arg(source));
     let file = std::fs::read(out).unwrap();
-    let run = hp48::run(&hp48::object(&file).unwrap(), 0x81001, 100_000_000).unwrap();
+    let object = hp48::object(&file).unwrap();
+    let run = hp48::run_with_keys(&object, 0x81001, 100_000_000, events, look).unwrap();
     println!("{name}: {} bytes, {} cycles", file.len(), run.cycles);
     assert!(run.return_levels <= hp48::MAX_RETURN_LEVELS);
     run
@@ -529,6 +543,7 @@ fn programs_for_the_calculator() {
                 };
                 // Too big for the calculator's memory if hardly optimised.
                 if kind == "optimised" {
+                    interactive(libs, opt_level);
                     let text = "Run 1, 16 checks\nAll OK";
                     assert_eq!(check("math", &[]), output(text));
                 }
@@ -542,4 +557,188 @@ fn programs_for_the_calculator() {
             });
         }
     });
+}
+
+/// Draws slowly, but so simply that it must be right.
+struct Model(hp48::Display);
+
+impl Model {
+    fn change(&mut self, x: i32, y: i32, new: impl Fn(bool) -> bool) {
+        if (0..131).contains(&x) && (0..64).contains(&y) {
+            let pixel = &mut self.0[y as usize][x as usize];
+            *pixel = new(*pixel);
+        }
+    }
+
+    fn set(&mut self, x: i32, y: i32, dark: bool) {
+        self.change(x, y, |_| dark);
+    }
+
+    fn fill(&mut self, x: i32, y: i32, width: i32, height: i32, dark: bool) {
+        for y in y..y + height {
+            (x..x + width).for_each(|x| self.set(x, y, dark));
+        }
+    }
+
+    fn invert(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        for y in y..y + height {
+            (x..x + width).for_each(|x| self.change(x, y, |old| !old));
+        }
+    }
+
+    fn draw(&mut self, x: i32, y: i32, rows: &[u8]) {
+        for (y, row) in (y..).zip(rows) {
+            let set = (0..8).filter(|bit| row >> bit & 1 == 1);
+            set.for_each(|bit| self.set(x + bit, y, true));
+        }
+    }
+}
+
+const KEYS: [&str; 49] = [
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "Mth",
+    "Prg",
+    "Cst",
+    "Var",
+    "Up",
+    "Nxt",
+    "Quote",
+    "Sto",
+    "Eval",
+    "Left",
+    "Down",
+    "Right",
+    "Sin",
+    "Cos",
+    "Tan",
+    "Sqrt",
+    "Power",
+    "Inverse",
+    "Enter",
+    "Negate",
+    "Eex",
+    "Del",
+    "Backspace",
+    "Alpha",
+    "Seven",
+    "Eight",
+    "Nine",
+    "Divide",
+    "LeftShift",
+    "Four",
+    "Five",
+    "Six",
+    "Multiply",
+    "RightShift",
+    "One",
+    "Two",
+    "Three",
+    "Subtract",
+    "On",
+    "Zero",
+    "Point",
+    "Space",
+    "Add",
+];
+
+const TEXT: &str = "
+##############
+#....###.###.#
+#.##.#.....#.#
+##.#.##....#.#
+##.#.#....#..#
+#.##.#....#..#
+#............#
+####.###.#####
+#..#.#.#.#####
+##.#.#.#.#####
+##.#.#.#.#####
+####.###.#####
+#........#####
+##############
+";
+
+fn interactive(libs: &Path, opt_level: &str) {
+    use hp48::Event::{Press, Release};
+
+    let start = |case: &str, events: &[(u64, hp48::Event)]| {
+        let cfg = format!("--cfg=case=\"{case}\"");
+        let name = case.to_owned();
+        let args = [cfg.as_str(), "-Clink-arg=--output=2000"];
+        let mut last = None;
+        let mut look = |display: &_| last = Some(*display);
+        let source = fixture("interactive");
+        let run = run_interactive(libs, opt_level, &source, &name, &args, events, &mut look);
+        (run.outcome, last)
+    };
+    let output = |text: String| hp48::Outcome::Output(text);
+
+    {
+        let mut screen = Model([[false; 131]; 64]);
+        fn b<T>(value: T) -> T {
+            value
+        }
+        include!("fixtures/drawing.in");
+        let (outcome, display) = start("drawing", &[]);
+        assert_eq!(outcome, output(String::new()));
+        let (display, expected) = (picture(&display.unwrap()), picture(&screen.0));
+        assert!(display == expected, "{display}\nis not\n{expected}");
+    }
+
+    let (_, display) = start("text", &[]);
+    let text = picture(&display.unwrap());
+    let lines: Vec<_> = text.lines().take(14).map(|line| &line[..14]).collect();
+    assert_eq!(lines.join("\n"), TEXT.trim());
+
+    // The display and keys are the system's again after an error, too.
+    let args = ["--cfg=case=\"text\"", "-Clink-arg=--stack=130000"];
+    let (name, source) = ("big", fixture("interactive"));
+    let run = run_program(libs, opt_level, &source, name, &args);
+    assert_eq!(run.outcome, hp48::Outcome::NoMemory);
+
+    // One after the other.
+    let mut events = Vec::new();
+    let mut expected = String::new();
+    let mut time = 1_000_000;
+    let mut then = |events: &mut Vec<_>, event| {
+        time += 400_000;
+        events.push((time, event));
+    };
+    for (key, name) in (1..).zip(KEYS).filter(|(key, _)| *key != hp48::ON) {
+        then(&mut events, Press(key));
+        then(&mut events, Release(key));
+        expected += &format!("{name} None true {}\n", name == "LeftShift");
+    }
+    // Shifts that are held.
+    for (key, name) in [(35, "Left"), (30, "Alpha"), (40, "Right")] {
+        then(&mut events, Press(key));
+        then(&mut events, Press(25));
+        then(&mut events, Release(25));
+        then(&mut events, Release(key));
+        let (shift, left) = (KEYS[key as usize - 1], name == "Left");
+        expected += &format!("{shift} None true {left}\nEnter {name} true {left}\n");
+    }
+    then(&mut events, Press(hp48::ON));
+    expected += "On None false false\n";
+    assert_eq!(start("keys", &events).0, output(expected));
+
+    // The queue has space for 15 keys, and ON comes first.
+    let mut events: Vec<_> = (1..=20).map(|key| (300_000, Press(key))).collect();
+    events.push((300_000, Press(hp48::ON)));
+    let expected = ["On"].iter().chain(&KEYS[..15]);
+    let expected = expected.map(|name| format!("{name}\n")).collect();
+    assert_eq!(start("queue", &events).0, output(expected));
+}
+
+fn picture(display: &hp48::Display) -> String {
+    let line = |row: &[bool; 131]| -> String {
+        let pixels = row.iter().map(|dark| if *dark { '#' } else { '.' });
+        pixels.chain(['\n']).collect()
+    };
+    display.iter().map(line).collect()
 }

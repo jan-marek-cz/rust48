@@ -213,16 +213,33 @@ results in the simulator and, on 2026-12-27, in Emu48 for Android with a real RO
   check that programs use at most 5.
 - The simulator imitates the four ROM routines from their documentation, and
   fills with garbage everything that they may change.
+- `hp48_rt::screen`: programs draw into a `Screen` of their own, 131 x 64 pixels,
+  and `show` copies it to the text display. It has pixels, rectangles, small
+  pictures, and text in a 3 x 5 font of our own. Graphics need no hardware registers:
+  RPL commands around the program prepare the display and let the system draw it
+  again, also after an error.
+- `hp48_rt::keys`: the system's interrupt handler still handles the keyboard.
+  `next` and `wait` take keys from its queue, `is_down` reads its table of keys, and
+  ON is its counter for that key. So ON and C still stop a program that hangs.
+- The simulator has a keyboard and a display for tests. This part and
+  `examples/draw` have only run there, not with a real ROM.
 
 Next:
 
 - Run `hello` and `examples/checks` on an HP 48G+.
+- Run `examples/draw` in the emulator.
 - Run a stored program many times, and compare `MEM` before and after.
 - Compare the simulator's cycle counts with the real time.
 
 Not done:
 
-- Input: programs cannot read the stack or keys, or draw.
+- Programs cannot read values from the calculator's stack, or measure time.
+- Waiting for a key does not save power. While a key is down, the system's handler
+  takes up to 75% of the time, according to its documentation.
+- Drawing is slow: about 3 ms for a character, 0.4 ms for a byte of a filled
+  area and 4 ms for `show`, if the simulator's cycle counts are right. Iterators and
+  closures in inner loops stay calls, and values stay in memory between operations.
+  Improving that in the backend would help all programs.
 - A program is in memory twice while it runs, so about 60 KB is the most that fits
   a 48G+.
 - Nothing notices a stack overflow. It overwrites the output, then the program.

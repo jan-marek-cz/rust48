@@ -19,6 +19,9 @@
 // Empty for other targets, so that the workspace also builds for the host.
 #![cfg(target_arch = "saturn")]
 
+pub mod keys;
+pub mod screen;
+
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 

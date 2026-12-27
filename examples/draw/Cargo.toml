@@ -1,0 +1,15 @@
+[package]
+name = "draw"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+hp48-rt = { path = "../../crates/hp48-rt" }
+
+[profile.dev]
+opt-level = 2
+
+# Not part of the main workspace, which is built for the host.
+[workspace]

@@ -1,0 +1,29 @@
+{
+    // Included by `interactive.rs`, and by the test, which has a simple model of
+    // the screen to compare with.
+    screen.fill(b(3), b(2), 40, 5, true);
+    screen.fill(8, 9, b(8), 2, true);
+    screen.fill(9, 12, b(6), 2, true);
+    screen.fill(120, 0, 50, b(200), true);
+    screen.fill(-5, -5, b(9), 9, true);
+    screen.fill(10, 3, b(20), 2, false);
+    screen.fill(b(131), 0, 5, 5, true);
+    screen.fill(0, b(64), 5, 5, true);
+    screen.fill(50, 50, b(0), 5, true);
+    screen.fill(50, 50, 5, b(-3), true);
+    screen.invert(b(0), 20, 131, 10);
+    screen.invert(5, b(25), 70, 10);
+    screen.invert(b(125), 58, 9, 9);
+    for (x, y) in [(0, 0), (130, 63), (130, 0), (0, 63), (-1, 5), (131, 5), (5, -1), (5, 64)] {
+        screen.set(b(x), b(y), true);
+    }
+    screen.set(b(12), 20, false);
+    screen.set(b(12), 40, false);
+    let picture = b([0b1000_0111, 0b0100_0000, 0b1111_1111, 0, 0b0000_0001]);
+    for i in 0..9 {
+        screen.draw(b(40 + 9 * i), 36 + i, &picture);
+    }
+    for (x, y) in [(129, 14), (130, 50), (-3, 40), (-8, 50), (124, 40), (123, 48), (131, 40), (60, -2), (70, 61), (80, 64), (90, -5)] {
+        screen.draw(b(x), b(y), &picture);
+    }
+}

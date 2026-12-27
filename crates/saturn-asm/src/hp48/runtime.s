@@ -29,3 +29,217 @@
  BSS 8
  BSS 8
  BSS 8
+*
+* The functions below are for `hp48-rt`. At a call D1 points at the return address,
+* the result goes above that, and the arguments are below. Names in braces are
+* ROM addresses, see `hp48.rs`. ROM has pointers to its variables there, because
+* these are elsewhere on an HP 48S.
+*
+* fn __hp48_show(pixels: *const u8) -> u32
+* Copies 64 rows of 17 bytes to the text display. Returns 0 if that has not the
+* size it should have.
+.global __hp48_show
+ D1=D1- 8
+ C=DAT1 A
+ C=C+C A
+ D0=C
+ D1=D1+ 16
+ C=0 W
+ DAT1=C 8
+ CD1EX
+ R0=C
+ D1=(5) #{ADISP}
+ C=DAT1 A
+ D1=C
+ C=DAT1 A
+ D1=C
+* After the prolog and the length: height and width.
+ D1=D1+ 10
+ A=DAT1 A
+ LC(5) #40
+ ?A<C A
+ GOYES shown
+ D1=D1+ 5
+ A=DAT1 A
+ LC(5) #83
+ ?A#C A
+ GOYES shown
+ D1=D1+ 5
+ LC(5) #87
+ B=C A
+row:
+ A=DAT0 W
+ DAT1=A W
+ D0=D0+ 16
+ D1=D1+ 16
+ B=B-1 A
+ GONC row
+ C=R0
+ D1=C
+ C=0 A
+ C=C+1 A
+ DAT1=C A
+ D1=D1- 8
+ RTN
+shown:
+ C=R0
+ D1=C
+ D1=D1- 8
+ RTN
+*
+* fn __hp48_key() -> u32
+* Takes a key from the system's queue, or returns 0. The queue starts with two
+* nibbles, which are the indices of the next key to get and to put. Interrupts
+* only change the second one.
+.global __hp48_key
+ D1=D1+ 8
+ C=0 W
+ DAT1=C 8
+ CD1EX
+ R0=C
+ D1=(5) #{KEYBUFFER}
+ C=DAT1 A
+ D1=C
+ A=0 A
+ A=DAT1 1
+ D1=D1+ 1
+ C=0 A
+ C=DAT1 1
+ ?A=C A
+ GOYES nokey
+ B=A A
+ A=A+A A
+ CD1EX
+ D=C A
+ C=C+A A
+ C=C+1 A
+ D1=C
+ A=0 A
+ A=DAT1 B
+* Now that the key is read, free its place. The index has one nibble, so it wraps.
+ C=D A
+ C=C-1 A
+ D1=C
+ C=B A
+ C=C+1 P
+ DAT1=C 1
+ C=R0
+ D1=C
+ DAT1=A A
+nokey:
+ C=R0
+ D1=C
+ D1=D1- 8
+ RTN
+*
+* fn __hp48_held() -> u64
+* A bit for every key that is down, as the system last saw it.
+.global __hp48_held
+ D1=D1+ 8
+ CD1EX
+ R0=C
+* ROM only has the low four nibbles of the address. The fifth is where RAM is.
+ D1=(5) #{KEYSTATE}
+ A=DAT1 A
+ D1=(5) #{IRAM@}
+ C=DAT1 A
+ D1=C
+ D1=AS
+ A=0 W
+ A=DAT1 13
+ C=R0
+ D1=C
+ DAT1=A W
+ D1=D1- 8
+ RTN
+*
+* fn __hp48_cancelled() -> u32
+* How often ON was pressed since the last call.
+.global __hp48_cancelled
+ D1=D1+ 8
+ CD1EX
+ R0=C
+ D1=(5) #{ATTNFLG}
+ C=DAT1 A
+ D1=C
+ A=0 W
+ A=DAT1 A
+ C=0 A
+ DAT1=C A
+ C=R0
+ D1=C
+ DAT1=A 8
+ D1=D1- 8
+ RTN
+*
+* fn __hp48_blend(at: *mut u8, rows: *const u8, count: u32, mask: u32, shift: u32)
+* Changes two bytes in each of `count` rows of a picture, but at least in one. The
+* rows are 17 bytes long and `at` is in the first one. Every byte in `rows` is
+* shifted by 0 to 7 bits. The mask says which of its bits count, or if it is 0,
+* that is the ones that are set.
+.global __hp48_blend
+ CD1EX
+ R0=C
+ D1=C
+ D1=D1- 8
+ A=DAT1 A
+ A=A+A A
+ D0=A
+ D1=D1- 16
+ C=DAT1 A
+ R1=C
+ D1=D1- 8
+ C=DAT1 A
+ D=C A
+ D1=D1- 8
+ C=DAT1 A
+ ST=C
+ C=R0
+ D1=C
+ D1=D1- 16
+ C=DAT1 A
+ C=C+C A
+ D1=C
+blend:
+ A=0 A
+ A=DAT1 B
+ D1=D1+ 2
+ C=D A
+ ?C#0 B
+ GOYES masked
+ C=A A
+masked:
+ ?ST=0 0
+ GOYES shift2
+ A=A+A A
+ C=C+C A
+shift2:
+ ?ST=0 1
+ GOYES shift4
+ A=A+A A
+ A=A+A A
+ C=C+C A
+ C=C+C A
+shift4:
+ ?ST=0 2
+ GOYES shifted
+ ASL A
+ CSL A
+shifted:
+ B=A A
+ C=-C-1 A
+ A=DAT0 4
+ A=A&C A
+ A=A!B A
+ DAT0=A 4
+ D0=D0+ 16
+ D0=D0+ 16
+ D0=D0+ 2
+ C=R1
+ C=C-1 A
+ R1=C
+ ?C#0 A
+ GOYES blend
+ C=R0
+ D1=C
+ RTN

@@ -55,6 +55,14 @@ way, there. Expected results:
 | `exit` | `exit works` |
 | `nomem` | no text, but the error "Insufficient Memory" (needs a calculator with at most 128 KB) |
 
+`examples/draw` uses the screen and the keys: draw with the arrow keys, ENTER raises
+and lowers the pen, DEL clears, ON quits. For the simulator, add numbers of keys to
+press, counted from the top left. It prints the display at the end:
+
+```sh
+../../target/debug/saturn-sim target/saturn-hp48-none/debug/draw 18 17 45
+```
+
 ## License
 
 MIT or Apache-2.0, at your option.

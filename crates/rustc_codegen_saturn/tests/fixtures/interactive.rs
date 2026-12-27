@@ -1,0 +1,56 @@
+//! Programs that use the display and keys, one for every value of `case`.
+#![no_std]
+#![no_main]
+#![allow(unexpected_cfgs, unused_imports)]
+
+use core::fmt::Write;
+use core::hint::black_box as b;
+use hp48_rt::keys::{self, Key};
+use hp48_rt::println;
+use hp48_rt::screen::Screen;
+
+#[cfg(case = "drawing")]
+#[unsafe(no_mangle)]
+fn main() {
+    let mut screen = Screen::new();
+    include!("drawing.in");
+    assert!(b(&screen).is_set(130, 63) && !screen.is_set(12, 40) && !screen.is_set(131, 5));
+    screen.show();
+}
+
+/// The test compares the letters with `text` below.
+#[cfg(case = "text")]
+#[unsafe(no_mangle)]
+fn main() {
+    let mut screen = Screen::new();
+    screen.fill(0, 0, 20, 14, true);
+    let _ = write!(screen.at(b(1), b(1)), "aF{}\n@\u{e9}", b(7));
+    screen.show();
+    screen.clear();
+}
+
+/// Prints every key, and whether it and the left shift key are down.
+#[cfg(case = "keys")]
+#[unsafe(no_mangle)]
+fn main() {
+    loop {
+        let press = keys::wait();
+        let down = [press.key, Key::LeftShift].map(keys::is_down);
+        println!("{:?} {:?} {} {}", press.key, press.shift, down[0], down[1]);
+        if press.key == Key::On {
+            return;
+        }
+    }
+}
+
+/// Is busy for a while before it asks for keys.
+#[cfg(case = "queue")]
+#[unsafe(no_mangle)]
+fn main() {
+    for i in 0..b(20_000) {
+        b(i);
+    }
+    while let Some(press) = keys::next() {
+        println!("{:?}", press.key);
+    }
+}
