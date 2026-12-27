@@ -24,6 +24,39 @@ pub enum Key {
     On, Zero, Point, Space, Add,
 }
 
+impl Key {
+    /// The number on the key, if it is one from 0 to 9.
+    pub fn digit(self) -> Option<u8> {
+        Some(match self {
+            Key::Zero => 0,
+            Key::One => 1,
+            Key::Two => 2,
+            Key::Three => 3,
+            Key::Four => 4,
+            Key::Five => 5,
+            Key::Six => 6,
+            Key::Seven => 7,
+            Key::Eight => 8,
+            Key::Nine => 9,
+            _ => return None,
+        })
+    }
+}
+
+impl Key {
+    /// The letter that the key has together with ALPHA, as a capital in ASCII. From the
+    /// HP 48G Series User's Guide, page 2-3.
+    pub fn letter(self) -> Option<u8> {
+        match self {
+            Key::Negate => Some(b'Y'),
+            Key::Eex => Some(b'Z'),
+            // From `A` to `Inverse`.
+            _ if (self as u8) <= 24 => Some(b'A' - 1 + self as u8),
+            _ => None,
+        }
+    }
+}
+
 /// By number, from 1 on.
 #[rustfmt::skip]
 const KEYS: [Key; 49] = {

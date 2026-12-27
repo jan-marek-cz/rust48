@@ -71,9 +71,30 @@ press, counted from the top left. It prints the display at the end:
 cargo run -- 18 17 45
 ```
 
+`examples/form` calculates the payments for a loan. Up and down select a field, digits,
+the point and +/- type a number, backspace and DEL delete, and left and right change the
+choice. ENTER asks whether to leave the name and the payment on the stack, and ON ends the
+program. With the numbers it starts with, the payment is `188.71`.
+
+Letters for the name need ALPHA, like in the calculator's own command line:
+
+| Keys | Letters |
+|---|---|
+| ALPHA | one capital |
+| ALPHA, left shift | one small letter |
+| ALPHA twice | capitals until ALPHA is pressed again |
+| then left shift, ALPHA | small letters, or capitals again |
+
+Until ALPHA is pressed again, the arrow keys are letters, too. The bottom right of the
+display shows what comes next.
+
 `examples/snake` is a game. The arrow keys steer, ENTER starts and pauses, and ON ends it
 and leaves the best score on the stack. It becomes faster with every piece of food.
 
 `examples/hunt` is a 3D game in a maze, seen from inside. The arrow keys walk and turn,
 ENTER shoots, DEL shows the map, and ON ends it. When all robots are destroyed, the exit
 opens. There are three levels.
+
+![Walking through a maze, seen from inside, and picking up a battery](images/hunt.gif)
+
+This is from the simulator, at about the speed of a 48G.

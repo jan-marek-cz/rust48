@@ -70,17 +70,15 @@ fn main() {
 }
 ```
 
-![The stack before, with 1, 2.5, -3 and 10, and after, with 2.625](docs/images/average.png)
+With `1`, `2.5`, `-3` and `10` on the stack, it leaves `2.625`.
 
-This is a drawing of the stack with the simulator's result. The calculator shows it in its
-own font.
+Forms and dialogs are ready to use. [`examples/form`](examples/form/src/main.rs)
+calculates the payments for a loan:
 
-There is also a 3D game, [`examples/hunt`](examples/hunt/src/main.rs):
+![A form with a name, the amount, interest and years, and a dialog with a question](docs/images/form.png)
 
-![Walking through a maze, seen from inside, and picking up a battery](docs/images/hunt.gif)
-
-The pictures of the planet and the game are from the simulator, which is part of this
-repository. The game runs at about the speed of a 48G.
+The pictures of the planet and the form are from the simulator, which is part of this
+repository.
 
 **The examples work in an emulator with a real ROM (Emu48 for Android), but no
 program has run on a real calculator yet.** A crash can erase the calculator's memory, so
@@ -89,7 +87,7 @@ make a backup, and use an emulator first.
 ## Start
 
 - [Getting started](docs/GETTING_STARTED.md): install it, and write a program of your own
-- [Examples](docs/EXAMPLES.md): what they do, and how to run them
+- [Examples](docs/EXAMPLES.md): what they do, and how to run them. There are games, too
 - [Design](docs/DESIGN.md): how it works
 - [To do](docs/TODO.md): what is open
 
@@ -98,7 +96,7 @@ make a backup, and use an emulator first.
 | `crates/rustc_codegen_saturn` | rustc backend: MIR to Saturn assembly |
 | `crates/saturn-asm` | assembler and linker |
 | `crates/saturn-sim` | simulator for tests |
-| `crates/hp48-rt` | runtime for programs: text, screen, keys, stack, time |
+| `crates/hp48-rt` | runtime for programs: text, screen, forms, keys, stack, time |
 
 `rust-toolchain.toml` pins the nightly and its components, so with rustup,
 `cargo test --workspace` runs all tests.
