@@ -193,6 +193,16 @@ calculator yet.
   | `clear` | 47,000 | 7,300 |
   | `draw` with 8 x 8 pixels | 8,400 | 5,600 |
   | `show` | 14,900 | 14,100 |
+- For 3D views, `bars` fills the first 56 rows with walls, 4 pixels wide each, and
+  `picture` draws 16 x 16 pixels stretched to any size, with transparent pixels and
+  hidden columns. Both are assembly code: in Rust, one stretched picture took 280,000
+  cycles instead of 125,000. The test compares them with a simple model.
+- `examples/hunt` follows one ray for each of the 32 bars from one line of the maze to the
+  next, which needs only additions. Tables that the compiler makes with `f64` replace
+  sines and all divisions. A view takes about 700,000 cycles in the simulator, so
+  a 48G should show about 5 per second. While a key is down, it will be fewer, because
+  the system then takes much of the time. Movement goes by the clock, so it is
+  equally fast everywhere.
 - `hp48_rt::keys`: the system's interrupt handler still handles the keyboard.
   `next` and `wait` take keys from its queue, `is_down` reads its table of keys, and
   ON is its counter for that key. So ON and C still stop a program that hangs.

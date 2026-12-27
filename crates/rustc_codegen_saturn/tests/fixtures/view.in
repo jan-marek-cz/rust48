@@ -1,0 +1,86 @@
+{
+    // Like `drawing.in`. After each step, `check` gets a sum of all pixels, and `value`.
+    #[allow(unused_mut)]
+    let mut check = |screen: &_, value: bool| {
+        let mut sum = value as u32;
+        for byte in bytes(screen).iter() {
+            sum = (sum ^ u32::from(*byte)).wrapping_mul(0x0100_0193);
+        }
+        report(sum);
+    };
+    screen.fill(0, 0, 131, 64, true);
+    let mut bars = [Bar::new(b(0), [0b0011, 0b0100]); 40];
+    for i in 1..40 {
+        let pattern = [i as u8, 0x5A ^ i as u8];
+        bars[i as usize] = Bar::new(b(i), pattern);
+    }
+    screen.bars(b(&bars[3..4]));
+    screen.bars(b(&bars[..0]));
+    check(&screen, true);
+    screen.bars(b(&bars));
+    check(&screen, true);
+    let picture = Picture::new([
+        b"#.#. ##   .#  .#",
+        b"                ",
+        b" #            # ",
+        b"................",
+        b"################",
+        b"##..##..##..##..",
+        b"..  ..  ..  ..  ",
+        b"#              .",
+        b"       ##       ",
+        b"      #..#      ",
+        b"     #    #     ",
+        b"    # ....  #   ",
+        b"   ##########   ",
+        b"   #........#   ",
+        b" . #........# . ",
+        b". ############ #",
+    ]);
+    let bordered = Picture::new([
+        b"#      .        ",
+        b"                ",
+        b"   #        ..  ",
+        b"          #     ",
+        b"        #   #   ",
+        b"          #     ",
+        b"  .             ",
+        b"               #",
+        b"                ",
+        b"      ###       ",
+        b"      # #       ",
+        b"      ###       ",
+        b"                ",
+        b" .              ",
+        b"                ",
+        b"#              #",
+    ])
+    .with_border();
+    #[rustfmt::skip]
+    let places = [
+        // One pixel for each, and less than that.
+        (56, 40, 16, !0), (3, -5, 9, !0), (100, 50, 1, !0),
+        // Partly hidden.
+        (5, 3, 30, 0x5555_5555), (77, 20, 40, 0xAA0F_F0AA), (0, 0, 56, 0),
+        // The 8 bytes are not enough for these, or end where the rows do.
+        (30, -10, 73, 0x1234_5678), (-7, 2, 135, 0xF0F0_F0F1), (64, 0, 64, !0),
+        (71, -3, 57, !0), (72, 9, 17, !0), (127, 0, 16, !0), (113, 30, 31, !0),
+        // Mostly outside.
+        (-60, -200, 255, !0), (-200, -100, 512, 0x9999_9999), (-511, -511, 9999, !0),
+        (-15, 5, 16, !0), (20, -15, 16, !0), (20, 55, 16, !0),
+        // Nothing of these is visible.
+        (128, 5, 9, !0), (-16, 5, 16, !0), (5, 56, 9, !0), (5, -16, 16, !0), (5, 5, 0, !0),
+        (i32::MIN, 5, 99, !0), (5, i32::MIN, 99, !0), (i32::MAX, i32::MAX, 99, !0),
+        (-600, 0, 512, !0),
+    ];
+    for (i, (x, y, size, strips)) in places.into_iter().enumerate() {
+        // So that every step changes something, and what is transparent is noticed.
+        screen.invert(0, 0, 131, 64);
+        let picture = if i % 3 == 1 { &bordered } else { &picture };
+        let any = screen.picture(picture, b(x), b(y), b(size), b(strips));
+        if i < 19 || any {
+            check(&screen, any);
+        }
+    }
+    check(&screen, true);
+}

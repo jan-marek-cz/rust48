@@ -707,6 +707,77 @@ impl Model {
             set.for_each(|bit| self.set(x + bit, y, true));
         }
     }
+
+    fn bars(&mut self, bars: &[Bar]) {
+        for (i, bar) in (0..32).zip(bars) {
+            for y in 0..56 {
+                let above = 28 - bar.half;
+                let pixels = match y {
+                    _ if y < above || y >= 56 - above => 0,
+                    _ if y == above || y == 55 - above => 0b1111,
+                    _ => bar.pattern[y as usize % 2],
+                };
+                (0..4).for_each(|bit| self.set(4 * i + bit, y, pixels >> bit & 1 == 1));
+            }
+        }
+    }
+
+    fn picture(&mut self, picture: &Picture, x: i32, y: i32, size: u32, strips: u32) -> bool {
+        let size = i64::from(size.min(512));
+        let start = |at: i32, i: usize| i64::from(at) + ((i as i64 * size) >> 4);
+        let mut any = false;
+        for (i, row) in picture.0.iter().enumerate() {
+            for (j, c) in row.iter().enumerate() {
+                for y in start(y, i).max(0)..start(y, i + 1).min(56) {
+                    for x in start(x, j).max(0)..start(x, j + 1).min(128) {
+                        if *c != b' ' && strips >> (x / 4) & 1 == 1 {
+                            any = true;
+                            self.set(x as i32, y as i32, *c == b'#');
+                        }
+                    }
+                }
+            }
+        }
+        any
+    }
+}
+
+/// The types of `hp48_rt::screen` for the model.
+#[derive(Clone, Copy)]
+struct Bar {
+    half: i32,
+    pattern: [u8; 2],
+}
+
+impl Bar {
+    fn new(half: u32, pattern: [u8; 2]) -> Self {
+        let half = half.clamp(1, 28) as i32;
+        Bar { half, pattern }
+    }
+}
+
+struct Picture([[u8; 16]; 16]);
+
+impl Picture {
+    fn new(text: [&[u8; 16]; 16]) -> Self {
+        Picture(text.map(|row| *row))
+    }
+
+    fn with_border(self) -> Self {
+        let mut new = self.0;
+        for (y, row) in self.0.iter().enumerate() {
+            for (x, _) in row.iter().enumerate().filter(|(_, c)| **c != b' ') {
+                for (dx, dy) in [(0, 1), (2, 1), (1, 0), (1, 2)] {
+                    let row = new.get_mut((y + dy).wrapping_sub(1));
+                    let pixel = row.and_then(|row| row.get_mut((x + dx).wrapping_sub(1)));
+                    if let Some(pixel @ b' ') = pixel {
+                        *pixel = b'.';
+                    }
+                }
+            }
+        }
+        Picture(new)
+    }
 }
 
 const KEYS: [&str; 49] = [
@@ -818,6 +889,27 @@ fn interactive(libs: &Path, opt_level: &str) {
         assert!(display == expected, "{display}\nis not\n{expected}");
     }
 
+    {
+        let mut screen = Model([[false; 131]; 64]);
+        fn b<T>(value: T) -> T {
+            value
+        }
+        let bytes = |screen: &Model| {
+            let rows = screen.0.iter().flat_map(|row| row.chunks(8));
+            let byte = |pixels: &[bool]| {
+                let pixels = pixels.iter().rev();
+                pixels.fold(0, |byte, dark| byte << 1 | u8::from(*dark))
+            };
+            rows.map(byte).collect::<Vec<u8>>()
+        };
+        let mut sums = String::new();
+        let mut report = |sum: u32| sums += &format!("{sum:x}\n");
+        include!("fixtures/view.in");
+        let (outcome, display) = start("view", &[]);
+        assert_eq!(outcome, output(sums));
+        assert_eq!(display.unwrap(), screen.0);
+    }
+
     let (_, display) = start("text", &[]);
     let text = picture(&display.unwrap());
     let lines: Vec<_> = text.lines().take(14).map(|line| &line[..14]).collect();
@@ -879,6 +971,40 @@ fn interactive(libs: &Path, opt_level: &str) {
     assert_eq!(looks[7], looks[8]);
     assert_eq!(dark(&looks[5]), dark(&looks[10]));
     assert!(looks[5] != looks[6] && looks[8] != looks[10]);
+
+    // Starts, turns, walks, shoots, looks at the map, and ends.
+    #[rustfmt::skip]
+    let keys = [
+        (500, 25, 50), (2000, 18, 900), (3200, 11, 1500), (5000, 25, 50), (6000, 28, 50),
+        (8000, 25, 50), (10000, hp48::ON, 50),
+    ];
+    let events =
+        keys.map(|(time, key, length)| [(ms(time), Press(key)), (ms(time + length), Release(key))]);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hunt/src/main.rs");
+    let mut looks = Vec::new();
+    let run = run_interactive(
+        libs,
+        opt_level,
+        &source,
+        "hunt",
+        &["-Clink-arg=--stack=8192"],
+        &[],
+        events.as_flattened(),
+        &mut |display| looks.push(*display),
+    );
+    let end = "Robot hunt, destroyed: 0\n";
+    assert_eq!(run.outcome, output(end.into()));
+    // The view, the map in the middle, and the same view again.
+    let part = |i: usize, columns: std::ops::Range<usize>| -> Vec<_> {
+        let rows = looks[i][..48].iter();
+        rows.map(|row| row[columns.clone()].to_vec()).collect()
+    };
+    assert!(part(2, 0..128) != part(4, 0..128) && part(4, 0..128) != part(6, 0..128));
+    assert_eq!(part(8, 0..128), part(12, 0..128));
+    // The maze has a wall all around it.
+    let map = part(10, 41..89);
+    assert!(map[..3].concat().iter().all(|dark| *dark));
+    assert!(map.iter().all(|row| row[..3] == [true; 3]));
 
     // One after the other.
     let mut events = Vec::new();

@@ -92,6 +92,10 @@ cargo run -- 18 17 45
 `examples/snake` is a game. The arrow keys steer, ENTER starts and pauses, and ON ends it
 and leaves the best score on the stack. It becomes faster with every piece of food.
 
+`examples/hunt` is a 3D game in a maze, seen from inside. The arrow keys walk and turn,
+ENTER shoots, DEL shows the map, and ON ends it. When all robots are destroyed, the exit
+opens. There are three levels.
+
 ## License
 
 MIT or Apache-2.0, at your option.
