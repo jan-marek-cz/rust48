@@ -10,6 +10,8 @@ pub const MAKE_N: u32 = 0x05B7D;
 pub const SHRINK: u32 = 0x16671;
 pub const GP_PUSH_A: u32 = 0x54266;
 pub const GET_TIME: u32 = 0x0130E;
+pub const DISABLE_INTR: u32 = 0x01115;
+pub const ALLOW_INTR: u32 = 0x010E5;
 pub const GETPTR: u32 = 0x067D2;
 pub const POP_NUMBER: u32 = 0x06641;
 pub const GETTEMP: u32 = 0x039BE;
@@ -49,6 +51,12 @@ pub const RECLAIMDISP: u32 = 0x130AC;
 pub const TURNMENUOFF: u32 = 0x4E2CF;
 /// Lets the system draw everything again when the program ends.
 pub const CLR_DAS_OK: u32 = 0x39144;
+
+/// A nibble that counts down 16 times per second.
+pub const TIMER1: u32 = 0x00137;
+/// From the highest bit: it is over, that wakes the processor, that is an interrupt,
+/// and an unknown one.
+pub const TIMER1_CONTROL: u32 = 0x0012E;
 
 /// Where ROM has the addresses of system variables, for all versions.
 pub const ADDR_ADISP: u32 = 0x1265A + 2;
@@ -112,6 +120,10 @@ pub fn object(sources: &[&str], memory: Memory) -> Result<Vec<u8>, String> {
             ("{IRAM@}", IRAM),
             ("{GetTime++}", GET_TIME),
             ("{SKIPOB}", SKIPOB),
+            ("{DisableIntr}", DISABLE_INTR),
+            ("{AllowIntr}", ALLOW_INTR),
+            ("{TIMERCTRL.1}", TIMER1_CONTROL),
+            ("{TIMER1}", TIMER1),
         ],
     );
     let mut sources = sources.to_vec();

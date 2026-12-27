@@ -34,7 +34,7 @@ Only if a program needs it:
 
 ## 4. Safety and power
 
-- [ ] Sleep in `time::pause` and `Repeat`, not only in `keys::wait`.
+- [ ] Find out how much power sleeping saves on a real calculator.
 
 ## On a real HP 48G+
 

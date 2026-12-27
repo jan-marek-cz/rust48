@@ -5,7 +5,7 @@
 //! system is slow at this, so while a key is down, programs run at a fraction of
 //! their speed.
 
-use crate::time::{TICKS_PER_SECOND, ticks};
+use crate::time::{self, TICKS_PER_SECOND, ticks};
 
 /// The keys, from left to right and then down, by what is printed on them without
 /// a shift.
@@ -170,15 +170,18 @@ impl Repeat {
         }
     }
 
-    /// Waits for the next repetition. Returns false when the key is up.
+    /// Waits for the next repetition. Returns false when the key is up. Longer waits save
+    /// power like `time::pause`.
     pub fn wait(&mut self) -> bool {
         while is_down(self.key) {
             let now = ticks();
-            if now.wrapping_sub(self.start) >= self.length {
+            let passed = now.wrapping_sub(self.start);
+            if passed >= self.length {
                 self.start = now;
                 self.length = self.interval;
                 return true;
             }
+            time::rest(self.length - passed);
         }
         false
     }

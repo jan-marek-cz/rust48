@@ -6,10 +6,11 @@
 //! cannot show that the documentation is right.
 
 use saturn_asm::hp48::{
-    ADDR_ADISP, ADDR_ATTNFLG, ADDR_KEYBUFFER, ADDR_KEYSTATE, ATTNFLGCLR, CLR_DA1_IS_STAT,
-    CLR_DAS_OK, DEPTH, DOBINT, DOCMP, DOCODE, DOCOL, DOCSTR, DOHSTR, DOLIST, DOREAL, ERRJMP,
-    ERRSET, ERRTRAP, FLUSHKEYS, GARBAGE, GET_TIME, GETPTR, GETTEMP, GP_PUSH_A, GPMEMERR, HEADER,
-    IRAM, MAKE_N, POP_NUMBER, RECLAIMDISP, SAVPTR, SEMI, SHRINK, SKIPOB, TURNMENUOFF,
+    ADDR_ADISP, ADDR_ATTNFLG, ADDR_KEYBUFFER, ADDR_KEYSTATE, ALLOW_INTR, ATTNFLGCLR,
+    CLR_DA1_IS_STAT, CLR_DAS_OK, DEPTH, DISABLE_INTR, DOBINT, DOCMP, DOCODE, DOCOL, DOCSTR, DOHSTR,
+    DOLIST, DOREAL, ERRJMP, ERRSET, ERRTRAP, FLUSHKEYS, GARBAGE, GET_TIME, GETPTR, GETTEMP,
+    GP_PUSH_A, GPMEMERR, HEADER, IRAM, MAKE_N, POP_NUMBER, RECLAIMDISP, SAVPTR, SEMI, SHRINK,
+    SKIPOB, TIMER1, TIMER1_CONTROL, TURNMENUOFF,
 };
 use saturn_asm::{Ptr, Reg};
 
@@ -90,6 +91,10 @@ const KEYSTATE_BITS: [u8; 49] = [
     // up VAR CST PRG             F E D C  B
     11, 10, 9, 8, 6, 5, 4, 3, 2,
 ];
+/// The bits of `TIMER1_CONTROL`.
+const OVER: u8 = 8;
+const WAKE: u8 = 4;
+const INTERRUPT: u8 = 2;
 const RETURN_STACK_SIZE: u32 = 0x100;
 /// How much is checked after the string.
 const CANARY: u32 = 0x40;
@@ -170,6 +175,7 @@ pub fn run_with(
             string: None,
             canary: None,
             output: None,
+            interrupts: true,
         },
         limit,
         asleep: 0,
@@ -185,6 +191,7 @@ pub fn run_with(
     machine.press(1);
     machine.press(ON);
     machine.held.clear();
+    machine.update_held();
     machine.keys_flushed = true;
 
     let result = machine.secondary(address)?;
@@ -388,6 +395,35 @@ impl Machine<'_> {
             state | u64::from(*key != ON && held(*key)) << bit
         });
         self.cpu.mem.write(KEYSTATE, 13, state);
+        // While a key is down, the system looks again and again. Otherwise it leaves the
+        // timer alone, which keeps running.
+        let control = if self.held.is_empty() {
+            OVER
+        } else {
+            WAKE | INTERRUPT
+        };
+        self.cpu.mem.set_nibble(TIMER1_CONTROL, control);
+        self.cpu.mem.set_nibble(TIMER1, 0);
+    }
+
+    /// Without interrupts. Returns when the timer or a key ends this.
+    fn sleep(&mut self) -> u64 {
+        let mem = &mut self.cpu.mem;
+        let control = mem.nibble(TIMER1_CONTROL);
+        let timer = mem.nibble(TIMER1);
+        assert_eq!(control & (OVER | WAKE), WAKE, "nothing would wake it");
+        if !self.held.is_empty() {
+            assert_eq!(control & INTERRUPT, INTERRUPT, "the system needs that");
+            assert_eq!(timer, 0, "the system would be late");
+        }
+        // It is over after 0, and the first step can come at once.
+        let period = CYCLES_PER_SECOND / 16;
+        let steps = self.cpu.cycles / period + 1 + u64::from(timer);
+        mem.set_nibble(TIMER1_CONTROL, control | OVER);
+        mem.set_nibble(TIMER1, 0xF);
+        let is_key = |event: &&(u64, Event)| matches!(event.1, Event::Press(_));
+        let key = self.events.iter().find(is_key);
+        key.map_or(self.limit, |event| event.0).min(steps * period)
     }
 
     fn code(&mut self, at: u32) -> Executed {
@@ -412,6 +448,7 @@ impl Machine<'_> {
 
         while self.cpu.pc != object + 5 {
             if let Some(((cycle, event), rest)) = self.events.split_first()
+                && self.rom.interrupts
                 && self.cpu.cycles >= *cycle
             {
                 self.look();
@@ -432,7 +469,12 @@ impl Machine<'_> {
             // SHUTDN
             if cpu.pc >= RAM && cpu.mem.read(cpu.pc, 3) == 0x708 {
                 assert_eq!(cpu.out & 0x1FF, 0x1FF, "some keys would not wake it");
-                let end = self.events.first().map_or(self.limit, |event| event.0);
+                let end = if self.rom.interrupts {
+                    self.events.first().map_or(self.limit, |event| event.0)
+                } else {
+                    self.sleep()
+                };
+                let cpu = &mut self.cpu;
                 self.asleep += end.saturating_sub(cpu.cycles);
                 cpu.cycles = cpu.cycles.max(end);
                 cpu.pc += 3;
@@ -444,6 +486,14 @@ impl Machine<'_> {
                 cpu.step()?;
                 continue;
             }
+            if cpu.pc == ALLOW_INTR {
+                let control = cpu.mem.nibble(TIMER1_CONTROL);
+                assert!(control & (WAKE | INTERRUPT) != WAKE, "it would wake again");
+                if control & INTERRUPT != 0 {
+                    self.update_held();
+                }
+            }
+            let cpu = &mut self.cpu;
             if !self.rom.call(cpu) {
                 // An error drops everything that is running.
                 return Ok(None);
@@ -463,6 +513,7 @@ impl Machine<'_> {
         self.rom.state[0] += 5;
         self.rom.check_registers(&self.cpu);
         assert_eq!(self.cpu.p, 0);
+        assert!(self.rom.interrupts);
         assert!(!self.cpu.decimal, "RPL would crash");
         Ok(Some(next))
     }
@@ -614,6 +665,7 @@ struct Rom {
     canary: Option<u32>,
     /// The string on level 1, if the program put one there.
     output: Option<u32>,
+    interrupts: bool,
 }
 
 impl Rom {
@@ -770,7 +822,15 @@ impl Rom {
                 self.output = is_text.then_some(object);
                 self.load_registers(cpu);
             }
+            DISABLE_INTR | ALLOW_INTR => {
+                let allow = cpu.pc == ALLOW_INTR;
+                assert_ne!(self.interrupts, allow);
+                assert!(cpu.rstk.depth() <= MAX_RETURN_LEVELS);
+                self.interrupts = allow;
+                cpu.regs[Reg::C as usize] ^= 0xF_FFFF;
+            }
             GET_TIME => {
+                assert!(self.interrupts, "it would allow them");
                 // It needs three more, and then interrupts need their share.
                 assert!(cpu.rstk.depth() <= MAX_RETURN_LEVELS - 3);
                 cpu.cycles += 2000;

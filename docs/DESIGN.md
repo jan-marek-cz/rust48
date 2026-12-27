@@ -188,7 +188,12 @@ calculator yet.
 - `keys::wait` stops the processor with `SHUTDN` until an interrupt. The system's
   interrupt handler still does all the work. A key that arrives between the look at the
   queue and `SHUTDN` is not lost: the handler schedules an interrupt every 1/16 s
-  while a key is down. `Repeat` and `time::pause` do not sleep.
+  while a key is down.
+- `time::pause` and `Repeat` sleep, too, if there is at least 1/8 s left. A timer that
+  counts 1/16 s wakes the processor, and the rest is a busy loop, so that the length is
+  exact. While a key is down, the system uses the same timer, and the program never
+  makes it wait longer. Interrupts are off for each sleep, at most 1/2 s, so that the
+  system cannot change the timer just before it. It then handles what it missed.
 - `hp48_rt::stack`: arguments and results on the calculator's stack: real and
   complex numbers, binary integers, strings and lists. Programs that use it get a different loader and exit. RPL's `DEPTH` runs
   before the program. Objects are only taken off the stack at the end, and not after a

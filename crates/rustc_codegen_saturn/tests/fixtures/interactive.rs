@@ -55,6 +55,21 @@ fn main() {
     }
 }
 
+/// Prints how long a pause was, and the keys that were pressed in the meantime.
+#[cfg(case = "pause")]
+#[unsafe(no_mangle)]
+fn main() {
+    use hp48_rt::time::{TICKS_PER_SECOND, pause, ticks};
+    for length in [TICKS_PER_SECOND * 3, 1000, 1] {
+        let start = ticks();
+        pause(b(length));
+        println!("{}", ticks().wrapping_sub(start) - length);
+    }
+    while let Some(press) = keys::next() {
+        println!("{:?} {}", press.key, keys::is_down(press.key));
+    }
+}
+
 /// Prints how often every key was repeated, and at the end how long a pause was.
 #[cfg(case = "repeat")]
 #[unsafe(no_mangle)]
