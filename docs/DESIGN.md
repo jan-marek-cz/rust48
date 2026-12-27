@@ -4,7 +4,7 @@ What is still open is in [TODO.md](TODO.md).
 
 ## Rules
 
-- License MIT OR Apache-2.0. Do not copy code from hp48xgcc or other GPL
+- License MIT. Do not copy code from hp48xgcc or other GPL
   projects, including emulators.
 - Never commit HP ROM files. Tests must not need one.
 - Never guess an encoding. Each opcode table in `saturn-asm` cites the document

@@ -101,4 +101,4 @@ make a backup, and use an emulator first.
 
 ## License
 
-MIT or Apache-2.0, at your option.
+[MIT](LICENSE)
