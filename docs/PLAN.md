@@ -225,14 +225,12 @@ results in the simulator and, on 2026-12-27, in Emu48 for Android with a real RO
 - `keys::Repeat`: repeats a key after 0.3 s. The system notices up to 1/16 s late that
   a key is up, so without this delay a short press moved the cursor in
   `examples/draw` by several pixels.
-- The simulator has a keyboard, a display and a clock for tests. `examples/draw` also
-  drew and ended properly in Emu48 with a real ROM. The clock and `Repeat` have only
-  run in the simulator.
+- The simulator has a keyboard, a display and a clock for tests. `examples/draw`,
+  which uses all three, also works in Emu48 with a real ROM.
 
 Next:
 
-- Run `hello` and `examples/checks` on an HP 48G+.
-- Run `examples/draw` with `Repeat` in the emulator.
+- Run the examples on an HP 48G+.
 - Run a stored program many times, and compare `MEM` before and after.
 - Compare the simulator's cycle counts with the real time.
 
