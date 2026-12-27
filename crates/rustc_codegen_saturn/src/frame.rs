@@ -49,6 +49,9 @@ pub enum Layout<'a> {
     Short(&'a Moves),
 }
 
+/// How many nibbles a frame can grow to make moves shorter.
+const SPARE: i64 = 64;
+
 /// A position in the frame, for any layout.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Spot {
@@ -430,6 +433,9 @@ impl Locals {
             };
             edges.iter().map(cost).sum::<i64>()
         };
+        // Every move can leave a hole, and with large locals that adds up.
+        let ends = slots.iter().map(|(_, slot)| slot).chain(reserved);
+        let limit = ends.map(|slot| slot.1).max().unwrap_or(0) + SPARE;
         for _ in 0..4 {
             let mut changed = false;
             for i in first..slots.len() {
@@ -463,7 +469,7 @@ impl Locals {
                 let partners: Vec<_> = starts.iter().map(|start| partners(*start)).collect();
                 let mut best = None;
                 for (start, partners) in starts.into_iter().zip(partners) {
-                    if start + size > rest.max(old.1) + size || !fits(start) {
+                    if start + size > limit || !fits(start) {
                         continue;
                     }
                     depths[local] = Some(start + size);

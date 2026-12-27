@@ -955,23 +955,17 @@ fn interactive(libs: &Path, opt_level: &str) {
 
     let ms = |ms| ms * (hp48::CYCLES_PER_SECOND / 1000);
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let source = root.join("examples/planet/src/main.rs");
-    // The README shows this program, and another one.
-    let read = |path: &Path| {
+    let source = root.join("examples/crab/src/main.rs");
+    // The README shows this program.
+    let [readme, code] = [&root.join("README.md"), &source].map(|path| {
         let text = std::fs::read_to_string(path).unwrap();
         text.replace("\r\n", "\n")
-    };
-    let readme = read(&root.join("README.md"));
-    for path in [&source, &root.join("examples/stack/src/bin/average.rs")] {
-        let code = read(path);
-        assert!(
-            readme.contains(&format!("```rust\n{code}```\n")),
-            "{path:?}"
-        );
-    }
+    });
+    assert!(readme.contains(&format!("```rust\n{code}```\n")));
+    // A large local, the screen, and many small ones: the default stack is enough.
     let events = [(ms(15_000), Press(25))];
     let mut look = |_: &_| ();
-    let name = "planet";
+    let name = "crab";
     let run = run_interactive(libs, opt_level, &source, name, &[], &[], &events, &mut look);
     assert_eq!(run.outcome, output("Goodbye!\n".into()));
 

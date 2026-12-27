@@ -4,30 +4,40 @@ Rust compiler backend for the HP Saturn CPU (HP 48G/G+/GX). It compiles a `no_st
 subset of Rust to machine code for the calculator.
 
 ```rust
-//! Draws a planet with a ring, and waits for a key.
+//! Says hello with a picture, and waits for a key.
 #![no_std]
 #![no_main]
 
 use core::fmt::Write;
 use hp48_rt::{keys, println, screen::Screen};
 
+const CRAB: [&str; 13] = [
+    " ## #           # ## ",
+    "##  ## ##   ## ##  ##",
+    "###### ##   ## ######",
+    " ####   #   #   #### ",
+    "  ##  #########  ##  ",
+    "  #################  ",
+    "   ###############   ",
+    "     ####   ####     ",
+    "  #################  ",
+    " #   ###########   # ",
+    "  ### ######### ###  ",
+    " #   #         #   # ",
+    "    #           #    ",
+];
+
 #[unsafe(no_mangle)]
 fn main() {
     let mut screen = Screen::new();
     let _ = write!(screen.at(34, 4), "Hello from Rust!");
 
-    for y in -16..=16 {
-        let (circle, ellipse) = (y * y, 12 * y * y);
-        for x in -40..=40 {
-            let planet = x * x + circle < 16 * 16;
-            let ring = (26 * 26..40 * 40).contains(&(x * x + ellipse));
-            // The upper half of the ring is behind the planet.
-            let dark = if planet && (y < 0 || !ring) {
-                (x + y) % 2 == 0
-            } else {
-                ring
-            };
-            screen.set(65 + x, 36 + y, dark);
+    // Every # becomes a dark square of 3 x 3 pixels.
+    for (row, y) in CRAB.iter().zip((18..).step_by(3)) {
+        for (c, x) in row.chars().zip((34..).step_by(3)) {
+            if c == '#' {
+                screen.fill(x, y, 3, 3, true);
+            }
         }
     }
 
@@ -37,48 +47,16 @@ fn main() {
 }
 ```
 
-![A planet with a ring, and the text "Hello from Rust!"](docs/images/planet.png)
+![A crab, and the text "Hello from Rust!"](docs/images/crab.png)
 
-That is all of [`examples/planet`](examples/planet/src/main.rs).
-
-Programs can also work with the calculator's stack and its decimal numbers. This is
-[`average`](examples/stack/src/bin/average.rs):
-
-```rust
-//! Takes all numbers from the stack and leaves their average.
-#![no_std]
-#![no_main]
-
-use hp48_rt::Real;
-use hp48_rt::stack::{self, Object};
-
-#[unsafe(no_mangle)]
-fn main() {
-    let mut sum = Real::ZERO;
-    let mut count = 0;
-    while let Some(object) = stack::pop() {
-        let Object::Real(number) = object else {
-            panic!("not a number on level {}", count + 1);
-        };
-        sum += number;
-        count += 1;
-    }
-    if count == 0 {
-        panic!("no numbers");
-    }
-    stack::push(sum / Real::from(count));
-}
-```
-
-With `1`, `2.5`, `-3` and `10` on the stack, it leaves `2.625`.
+That is all of [`examples/crab`](examples/crab/src/main.rs).
 
 Forms and dialogs are ready to use. [`examples/form`](examples/form/src/main.rs)
 calculates the payments for a loan:
 
-![A form with a name, the amount, interest and years, and a dialog with a question](docs/images/form.png)
+![Typing a name and numbers into a form, and a dialog with a question](docs/images/form.gif)
 
-The pictures of the planet and the form are from the simulator, which is part of this
-repository.
+Both pictures are from the simulator, which is part of this repository.
 
 **The examples work in an emulator with a real ROM (Emu48 for Android), but no
 program has run on a real calculator yet.** A crash can erase the calculator's memory, so

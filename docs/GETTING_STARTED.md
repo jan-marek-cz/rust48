@@ -117,7 +117,7 @@ and [EXAMPLES.md](EXAMPLES.md) says how to run them:
 | Example | Shows |
 | --- | --- |
 | `examples/hello` | text and a loop |
-| `examples/planet` | a picture and text on the display |
+| `examples/crab` | a picture and text on the display |
 | `examples/stack` | numbers, strings and lists from the stack |
 | `examples/draw` | display and keys |
 | `examples/form` | a form and dialogs |
