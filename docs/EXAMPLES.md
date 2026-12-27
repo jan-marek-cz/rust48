@@ -82,3 +82,7 @@ and leaves the best score on the stack. It becomes faster with every piece of fo
 `examples/hunt` is a 3D game in a maze, seen from inside. The arrow keys walk and turn,
 ENTER shoots, DEL shows the map, and ON ends it. When all robots are destroyed, the exit
 opens. There are three levels.
+
+![Walking through a maze, seen from inside, and picking up a battery](images/hunt.gif)
+
+This is from the simulator, at about the speed of a 48G.

@@ -80,12 +80,8 @@ calculates the payments for a loan:
 
 ![A form with the amount, interest, years and a choice, and a dialog with a question](docs/images/form.png)
 
-There is also a 3D game, [`examples/hunt`](examples/hunt/src/main.rs):
-
-![Walking through a maze, seen from inside, and picking up a battery](docs/images/hunt.gif)
-
-The pictures of the planet, the form and the game are from the simulator, which is part of
-this repository. The game runs at about the speed of a 48G.
+The pictures of the planet and the form are from the simulator, which is part of this
+repository.
 
 **The examples work in an emulator with a real ROM (Emu48 for Android), but no
 program has run on a real calculator yet.** A crash can erase the calculator's memory, so
@@ -94,7 +90,7 @@ make a backup, and use an emulator first.
 ## Start
 
 - [Getting started](docs/GETTING_STARTED.md): install it, and write a program of your own
-- [Examples](docs/EXAMPLES.md): what they do, and how to run them
+- [Examples](docs/EXAMPLES.md): what they do, and how to run them. There are games, too
 - [Design](docs/DESIGN.md): how it works
 - [To do](docs/TODO.md): what is open
 
