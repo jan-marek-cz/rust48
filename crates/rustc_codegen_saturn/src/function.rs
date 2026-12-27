@@ -34,7 +34,7 @@ use rustc_span::{RemapPathScopeComponents, Span, Spanned, Symbol};
 use crate::data::{Address, Data};
 use crate::emit::{Emitter, Entry, Reg, State, VIRTUAL, home, opposite};
 use crate::frame::{Layout, Locals, Moves, has_no_effect, unused_locals, weights};
-use crate::place::{Base, Slot};
+use crate::place::{Base, Slot, is_simple_factor};
 
 /// Defined by the runtime. Never returns.
 pub const PANIC: &str = "__ferrosat_panic";
@@ -146,6 +146,16 @@ fn is_comparison(op: BinOp) -> bool {
 
 fn truncate(value: u128, bytes: u64) -> u64 {
     value as u64 & (u64::MAX >> (64 - 8 * bytes))
+}
+
+/// The absolute value of a constant, and whether it is negative.
+fn absolute(int: Int, value: u128) -> (u64, bool) {
+    let value = truncate(value, int.bytes);
+    if int.signed && value & int.sign_bit() != 0 {
+        (truncate(u128::from(value.wrapping_neg()), int.bytes), true)
+    } else {
+        (value, false)
+    }
 }
 
 pub fn lower<'tcx>(
@@ -1716,20 +1726,6 @@ impl<'tcx> Lowering<'_, 'tcx> {
             return self.shift(left_shift, int, left, right);
         }
 
-        if matches!(op, BinOp::Div | BinOp::Rem)
-            && !int.signed
-            && let Value::Number(divisor, _) = self.value(right)?
-            && divisor.is_power_of_two()
-        {
-            self.load(Reg::A, left)?;
-            if op == BinOp::Rem {
-                self.out.const_c(divisor as u64 - 1);
-                self.out.op("A=A&C W");
-            } else {
-                self.shift_right_by(divisor.ilog2());
-            }
-            return Ok(Reg::A);
-        }
         if matches!(op, BinOp::Div | BinOp::Rem) {
             return self.divide(op == BinOp::Rem, int, left, right);
         }
@@ -1755,6 +1751,38 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 return Ok(Reg::A);
             }
         }
+        if matches!(op, BinOp::Mul | BinOp::MulUnchecked)
+            && let Value::Number(factor, _) = self.value(right)?
+            && let (factor, negative) = absolute(int, factor)
+            && is_simple_factor(factor)
+        {
+            self.raw = !self.out.clean;
+            let loaded = self.load(Reg::C, left);
+            self.raw = false;
+            loaded?;
+            let field = match int.bytes {
+                1 => "B",
+                2 | 4 if self.out.clean => "WP",
+                _ => "W",
+            };
+            if field != "W" {
+                self.out.op("A=0 W");
+            }
+            if field == "WP" {
+                self.out.op(format_args!("P= {}", 2 * int.bytes - 1));
+            }
+            self.out.times(factor, field);
+            if negative {
+                self.out.op(format_args!("A=-A {field}"));
+            }
+            if field == "WP" {
+                self.out.op("P= 0");
+            }
+            if field != "W" {
+                self.out.assume_clean(Reg::A, int.bytes);
+            }
+            return Ok(Reg::A);
+        }
         self.load_operands(left, right)?;
         let widths = [Reg::A, Reg::C].map(|reg| self.out.is_clean(reg, int.bytes));
         match op {
@@ -1776,6 +1804,13 @@ impl<'tcx> Lowering<'_, 'tcx> {
     fn shift_right_by(&mut self, count: u32) {
         (0..count / 4).for_each(|_| self.out.op("ASR W"));
         (0..count % 4).for_each(|_| self.out.op("ASRB"));
+    }
+
+    /// The same for a signed value whose sign bit has been flipped. Undoes that, too.
+    fn shift_right_flipped(&mut self, count: u32, int: Int) {
+        self.shift_right_by(count);
+        self.out.const_c(int.sign_bit() >> count);
+        self.out.op("A=A-C W");
     }
 
     /// Sets C to the result of an unsigned comparison of A and C.
@@ -1849,11 +1884,31 @@ impl<'tcx> Lowering<'_, 'tcx> {
     ) -> Result<Reg> {
         self.int(self.operand_ty(count))?;
         let arithmetic = int.signed && !left_shift;
-        if let Value::Number(count, _) = self.value(count)?
-            && !arithmetic
-        {
-            let count = count as u32 & (8 * int.bytes as u32 - 1);
-            if count / 4 + count % 4 <= 6 {
+        if let Value::Number(count, _) = self.value(count)? {
+            const LIMIT: u32 = 10;
+            let bits = 8 * int.bytes as u32;
+            let count = count as u32 & (bits - 1);
+            let few = count / 4 + count % 4 <= LIMIT;
+            if arithmetic && count == bits - 1 {
+                // Adding the sign bit carries if it is set.
+                let end = self.out.new_label();
+                self.load(Reg::A, value)?;
+                self.out.const_c(int.sign_bit());
+                self.out.narrow('+', int.bytes);
+                self.out.op("A=0 W");
+                self.out.op(format_args!("GONC {end}"));
+                self.out.op("A=A-1 W");
+                self.out.label(&end);
+                return Ok(Reg::A);
+            }
+            if arithmetic && few {
+                self.load(Reg::A, value)?;
+                self.out.const_c(int.sign_bit());
+                self.out.narrow('+', int.bytes);
+                self.shift_right_flipped(count, int);
+                return Ok(Reg::A);
+            }
+            if few && !arithmetic {
                 self.load(Reg::A, value)?;
                 let width = self.out.is_clean(Reg::A, int.bytes);
                 if left_shift {
@@ -1892,6 +1947,17 @@ impl<'tcx> Lowering<'_, 'tcx> {
         left: &Operand<'tcx>,
         right: &Operand<'tcx>,
     ) -> Result<Reg> {
+        if let Value::Number(divisor, _) = self.value(right)?
+            && let (divisor, negative) = absolute(int, divisor)
+            && divisor.is_power_of_two()
+        {
+            self.load(Reg::A, left)?;
+            self.divide_by_power(remainder, int, divisor);
+            if negative && !remainder {
+                self.out.op("A=-A W");
+            }
+            return Ok(Reg::A);
+        }
         if !int.signed {
             self.load_both(left, right)?;
             self.out.divide(int.bytes);
@@ -1919,6 +1985,47 @@ impl<'tcx> Lowering<'_, 'tcx> {
         Ok(Reg::C)
     }
 
+    /// Divides A by a power of two. This rounds towards 0, but shifts round down, so
+    /// negative numbers first need the largest possible remainder added.
+    fn divide_by_power(&mut self, remainder: bool, int: Int, divisor: u64) {
+        let rest = divisor - 1;
+        let count = divisor.ilog2();
+        if !remainder && !int.signed {
+            self.shift_right_by(count);
+        } else if !remainder {
+            let positive = self.out.new_label();
+            self.out.const_c(int.sign_bit());
+            self.out.narrow('+', int.bytes);
+            if rest != 0 {
+                // With its sign bit flipped, a negative number is small, so this
+                // cannot overflow.
+                self.out.op(format_args!("GONC {positive}"));
+                self.out.const_c(rest);
+                self.out.op("A=A+C W");
+                self.out.label(&positive);
+            }
+            self.shift_right_flipped(count, int);
+        } else if rest == 0 {
+            self.out.op("A=0 W");
+        } else if !int.signed {
+            self.out.const_c(rest);
+            self.out.op("A=A&C W");
+        } else {
+            // Doubling carries the sign bit out.
+            let positive = self.out.new_label();
+            let nibbles = rest.ilog2() / 4 + 1;
+            self.out.op("C=A W");
+            self.out.op(format_args!("P= {}", 2 * int.bytes - 1));
+            self.out.ops(&["C=C+C WP", "P= 0", "C=0 W"]);
+            self.out.op(format_args!("GONC {positive}"));
+            self.out.op(format_args!("LC({nibbles}) #{rest:X}"));
+            self.out.label(&positive);
+            self.out.ops(&["B=C W", "A=A+C W"]);
+            self.out.const_c(rest);
+            self.out.ops(&["A=A&C W", "A=A-B W"]);
+        }
+    }
+
     /// `A = left * right`. Returns a test for whether that overflowed.
     fn checked_multiply(
         &mut self,
@@ -1931,20 +2038,57 @@ impl<'tcx> Lowering<'_, 'tcx> {
             self.out.multiply_overflowing(int.signed);
             return Ok("?C#0 W");
         }
-        // The 64-bit product is exact, so see whether it survives truncation.
-        self.load(Reg::A, right)?;
-        self.extend(int, 8);
-        self.out.op("R0=A");
+        let (left, right) = if left.place().is_none() {
+            (right, left)
+        } else {
+            (left, right)
+        };
+        let max = truncate(u128::MAX, int.bytes);
+        // In any case, the 64-bit product is exact.
+        let factor = match self.value(right)? {
+            Value::Number(factor, _) => Some(absolute(int, factor)),
+            _ => None,
+        };
+        let Some((factor, negative)) = factor.filter(|(factor, _)| is_simple_factor(*factor))
+        else {
+            self.load_both(left, right)?;
+            if int.signed {
+                return Ok(self.out.multiply_signed(int.bytes));
+            }
+            self.out.multiply(8);
+            self.out.const_c(max);
+            return Ok("?A>C W");
+        };
+        if !int.signed {
+            self.load(Reg::C, left)?;
+            self.out.times(factor, "W");
+            self.out.const_c(max);
+            return Ok("?A>C W");
+        }
+        // With the sign bit flipped, this multiplies `left + sign`. Correct that so that
+        // the result is `left * right + sign`, which must be from 0 to `max`.
+        let sign = int.sign_bit();
         self.load(Reg::A, left)?;
-        self.extend(int, 8);
-        self.out.op("C=R0");
-        self.out.multiply(8);
-        self.out.op("R0=A");
-        self.out.const_c(truncate(u64::MAX.into(), int.bytes));
-        self.out.op("A=A&C W");
-        self.extend(int, 8);
-        self.out.op("C=R0");
-        Ok("?A#C W")
+        self.out.const_c(sign);
+        self.out.narrow('+', int.bytes);
+        self.out.op("C=A W");
+        self.out.times(factor, "W");
+        if negative {
+            self.out.op("A=-A W");
+            self.out.const_c(sign * (factor + 1));
+            self.out.op("A=A+C W");
+        } else if factor == 0 {
+            self.out.const_c(sign);
+            self.out.op("A=A+C W");
+        } else if factor > 1 {
+            self.out.const_c(sign * (factor - 1));
+            self.out.op("A=A-C W");
+        }
+        self.out.op("B=A W");
+        self.out.const_c(sign);
+        self.out.op("A=A-C W");
+        self.out.const_c(max);
+        Ok("?B>C W")
     }
 
     /// Computes the first field of a checked operation that `end` checks

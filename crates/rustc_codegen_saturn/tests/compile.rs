@@ -252,8 +252,13 @@ macro_rules! check_type {
         let mut inputs: Vec<($ty, $ty)> =
             edges.iter().flat_map(|a| edges.map(|b| (*a, b))).collect();
         inputs.extend((0..100).map(|_| (random.next() as $ty, random.next() as $ty)));
+        let every = |a: &$ty| (0..32).map(|b| (*a, b)).collect::<Vec<_>>();
+        let numbers = (0..8).map(|_| random.next() as $ty);
+        let numbers: Vec<_> = edges.into_iter().chain([!6, !99]).chain(numbers).collect();
+        let constants: Vec<_> = numbers.iter().flat_map(every).collect();
         for (name, host) in $all {
-            for &(a, b) in &inputs {
+            let is_constant = name.starts_with("constant");
+            for &(a, b) in if is_constant { &constants } else { &inputs } {
                 let expected = match catch_unwind(|| host(a, b)) {
                     Ok(value) => Outcome::Returned(value as $unsigned as u64),
                     Err(_) => Outcome::Panicked,

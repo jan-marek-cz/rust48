@@ -110,6 +110,48 @@ enum Unit {
     Bytes,
 }
 
+/// What to do after every doubling, to multiply by a number other than 0: '+' and '-'
+/// are for adding or subtracting once, and ' ' is for nothing. Whichever is shorter:
+/// only additions, or both.
+fn digits(factor: u64) -> Vec<char> {
+    let binary = |bit: u32| if factor >> bit & 1 == 1 { '+' } else { ' ' };
+    let binary: Vec<_> = (0..factor.ilog2()).rev().map(binary).collect();
+    let mut signed = Vec::new();
+    let mut rest = u128::from(factor);
+    while rest > 1 {
+        // Subtracting at the lowest of several ones replaces all but one of them.
+        let (digit, next) = match rest & 3 {
+            1 => ('+', rest - 1),
+            3 => ('-', rest + 1),
+            _ => (' ', rest),
+        };
+        signed.push(digit);
+        rest = next >> 1;
+    }
+    signed.reverse();
+    if steps(&signed) < steps(&binary) {
+        signed
+    } else {
+        binary
+    }
+}
+
+/// How many instructions `digits` stand for.
+fn steps(digits: &[char]) -> usize {
+    let mut steps = 0;
+    for run in digits.split_inclusive(|digit| *digit != ' ') {
+        let adds = run.last().is_some_and(|digit| *digit != ' ');
+        steps += run.len() / 4 + run.len() % 4 + usize::from(adds);
+    }
+    steps
+}
+
+/// Whether to multiply by a constant with `times`.
+pub fn is_simple_factor(factor: u64) -> bool {
+    const LIMIT: usize = 10;
+    factor == 0 || steps(&digits(factor)) <= LIMIT
+}
+
 impl Emitter {
     /// `A = C * factor`, on the field `field`.
     pub fn times(&mut self, factor: u64, field: &str) {
@@ -117,16 +159,17 @@ impl Emitter {
             self.op("A=0 W");
             return;
         }
-        let zeros = factor.trailing_zeros();
-        let odd = factor >> zeros;
         self.op(format_args!("A=C {field}"));
-        for bit in (0..odd.ilog2()).rev() {
-            self.op(format_args!("A=A+A {field}"));
-            if odd >> bit & 1 != 0 {
-                self.op(format_args!("A=A+C {field}"));
+        let mut shift = 0;
+        for digit in digits(factor) {
+            shift += 1;
+            if digit != ' ' {
+                self.shift_left_by(shift, field);
+                self.op(format_args!("A=A{digit}C {field}"));
+                shift = 0;
             }
         }
-        self.shift_left_by(zeros, field);
+        self.shift_left_by(shift, field);
     }
 
     /// Shifts A left by a constant.

@@ -1,9 +1,30 @@
 //! One function per operation and type; `operations!` also lists them for the
 //! test. See milestone1.rs for how fixtures are used.
 
+/// An expression with one of several constants `c`, by the number `b`. They wrap, so for
+/// unsigned types the negative ones are large.
+macro_rules! by_constant {
+    ($ty:ident, $b:ident, $c:ident => $body:expr, $($value:expr),*) => {'found: {
+        let mut left = $b & 31;
+        $(
+            if left == 0 {
+                const $c: $ty = $value as i128 as $ty;
+                break 'found ($body);
+            }
+            left -= 1;
+        )*
+        left
+    }};
+}
+
 macro_rules! operations {
     ($($ty:ident)*) => {$(
+        #[allow(non_upper_case_globals, clippy::modulo_one)]
         pub mod $ty {
+            const MIN: $ty = 1 << (BITS - 1);
+            const MAX: $ty = <$ty>::MAX;
+            const BITS: $ty = <$ty>::BITS as $ty;
+
             operations!(@fns $ty
                 add(a, b) = a + b;
                 sub(a, b) = a - b;
@@ -32,6 +53,27 @@ macro_rules! operations {
                 divide(a, b) = a / b;
                 remainder(a, b) = a % b;
                 divide_small(a, b) = a / (b >> (<$ty>::BITS - 4)) ^ a % 16 ^ a / 4;
+                // For these, the test uses every value of b from 0 to 31.
+                constant_divide(a, b) = by_constant!($ty, b, c => a / c,
+                    2, 4, 8, 16, 32, 64, MIN, -1, -2, -8, -64, 1, 10, 3, MAX);
+                constant_remainder(a, b) = by_constant!($ty, b, c => a % c,
+                    2, 4, 8, 16, 32, 64, MIN, -1, -2, -8, -64, 1, 10, 3, MAX);
+                constant_multiply(a, b) = by_constant!($ty, b, c => a.wrapping_mul(c),
+                    0, 1, 2, 3, 5, 7, 10, 15, 16, 17, 24, 31, 60, 96, 100, 127,
+                    -1, -2, -3, -8, -64, MIN, MAX, MAX / 2, MAX / 3);
+                constant_checked_multiply(a, b) = by_constant!($ty, b, c => a * c,
+                    0, 1, 2, 3, 5, 7, 10, 15, 16, 17, 24, 31, 60, 96, 100, 127,
+                    -1, -2, -3, -8, -64, MIN, MAX, MAX / 2, MAX / 3);
+                constant_overflowing_multiply(a, b) = by_constant!($ty, b, c => {
+                        let (product, overflow) = a.overflowing_mul(c);
+                        product ^ overflow as $ty
+                    },
+                    0, 1, 2, 3, 5, 7, 10, 15, 16, 17, 24, 31, 60, 96, 100, 127,
+                    -1, -2, -3, -8, -64, MIN, MAX, MAX / 2, MAX / 3);
+                constant_shift(a, b) = by_constant!($ty, b, c => a >> (c & (BITS - 1)),
+                    1, 2, 3, 4, 5, 6, 7, BITS / 2, BITS / 2 + 1, BITS - 2, BITS - 1);
+                constant_shift_left(a, b) = by_constant!($ty, b, c => a << (c & (BITS - 1)),
+                    1, 2, 3, 4, 5, 6, 7, BITS / 2, BITS / 2 + 1, BITS - 2, BITS - 1);
                 count_bits(a, _b) = (a.count_ones() | a.leading_zeros() << 7
                     | a.trailing_zeros() << 14) as $ty;
                 leading(a, b) = (a >> (b & (<$ty>::BITS as $ty - 1))).leading_zeros() as $ty;
