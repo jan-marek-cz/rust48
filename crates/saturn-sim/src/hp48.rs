@@ -455,6 +455,7 @@ impl Machine<'_> {
         self.rom.state[0] += 5;
         self.rom.check_registers(&self.cpu);
         assert_eq!(self.cpu.p, 0);
+        assert!(!self.cpu.decimal, "RPL would crash");
         Ok(Some(next))
     }
 }
@@ -568,6 +569,7 @@ impl Rom {
     /// Imitates the routine at the program counter. Returns false for an error.
     fn call(&mut self, cpu: &mut Cpu) -> bool {
         assert_eq!(cpu.p, 0, "ROM routines expect P = 0");
+        assert!(!cpu.decimal, "ROM routines expect hexadecimal mode");
         let all = [Reg::A, Reg::B, Reg::C, Reg::D];
         match cpu.pc {
             SAVPTR => {

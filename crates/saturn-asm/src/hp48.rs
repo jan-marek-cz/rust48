@@ -67,6 +67,7 @@ const STACK_EXIT: &str = include_str!("hp48/stack_exit.s");
 const STACK_ENTER: &str = include_str!("hp48/stack_enter.s");
 const STACK_NOTE: &str = include_str!("hp48/stack_note.s");
 const RUNTIME: &str = include_str!("hp48/runtime.s");
+const REAL: &str = include_str!("hp48/real.s");
 
 /// How much memory a program gets, in bytes.
 #[derive(Clone, Copy, Debug)]
@@ -101,7 +102,7 @@ pub fn object(sources: &[&str], memory: Memory) -> Result<Vec<u8>, String> {
         ],
     );
     let mut sources = sources.to_vec();
-    sources.push(&runtime);
+    sources.extend([&runtime, REAL]);
     // The state must be there even if nothing refers to it.
     let program = link(&sources, &["__hp48_start", "__hp48_state"], 0)?;
     let state = program.symbols["__hp48_state"];

@@ -67,6 +67,7 @@ way, there. Expected results:
 | File | Before | After |
 |---|---|---|
 | `prime` | `1000` | `1009`, the next prime |
+| `average` | `1`, `2.5`, `-3`, `10` | `2.625`, the average of all numbers |
 | `reverse` | `"Saturn"` | `"nrutaS"` |
 
 With a wrong argument, that stays on the stack below the message. In the simulator,

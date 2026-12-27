@@ -69,3 +69,26 @@ fn main() {
     while hp48_rt::Output.write_bytes(b".") {}
     assert!(!stack::push_text(b""));
 }
+
+/// Computes with two numbers. The order of results is the one of the operators here.
+#[cfg(case = "real")]
+#[unsafe(no_mangle)]
+fn main() {
+    let (Some(Object::Real(b)), Some(Object::Real(a))) = (stack::pop(), stack::pop()) else {
+        panic!("two numbers, please");
+    };
+    print!("{:?} {} {}", a.cmp(&b), a == b, a.max(b));
+    let mut c = a + b;
+    stack::push(c);
+    stack::push(a - b);
+    c *= -b;
+    c -= a;
+    stack::push(c);
+    stack::push(a / b);
+    print!(" {:?}", a.checked_div(Real::ZERO));
+    let huge = Real::new(1, 300).unwrap();
+    print!(" {:?} {}", huge.checked_mul(huge), Real::from(1) / huge / huge);
+    if a == Real::from(5) {
+        let _ = huge * huge;
+    }
+}

@@ -8,8 +8,8 @@ Parts of normal Rust that the compiler cannot translate yet. If a program needs 
 build stops with "is not supported" and says what. Nothing is miscompiled.
 
 - [ ] `f32` and `f64`. The processor has no instructions for them, so they would be slow
-      and large. Decide after arithmetic for `Real`, which may be the better choice for
-      calculator programs: it has 12 decimal digits, like the calculator.
+      and large. For calculator programs, `Real` may be the better choice: it has 12
+      decimal digits, like the calculator.
 - [ ] A real `compiler_builtins` replacement, the support library that Rust expects.
       Programs do not use it directly.
 
@@ -20,8 +20,8 @@ Only if a program needs it:
 
 ## 2. Real numbers
 
-- [ ] `+`, `-`, `*`, `/` and comparisons for `Real`. First check whether the ROM's
-      routines are documented well enough to call them.
+- [ ] Compare the rounding of results like 1 + 5E-12, exactly in the middle, with the
+      calculator. `Real` rounds them away from zero.
 - [ ] Square root and other functions
 
 ## 3. More types on the stack

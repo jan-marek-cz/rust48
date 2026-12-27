@@ -11,8 +11,10 @@ pub enum Trap {
     /// Not an instruction, or one that `saturn-asm` does not know.
     IllegalInstruction,
     /// A valid instruction the simulator does not implement (devices,
-    /// interrupts, decimal mode, and reading PC, which is poorly documented).
+    /// interrupts, and reading PC, which is poorly documented).
     Unimplemented(Inst),
+    /// Arithmetic in decimal mode on digits above 9.
+    NotDecimal,
     ReturnStackOverflow,
     ReturnStackUnderflow,
     CycleLimit,
@@ -32,6 +34,8 @@ pub struct Cpu {
     pub p: u8,
     pub pc: u32,
     pub carry: bool,
+    /// Whether arithmetic is decimal.
+    pub decimal: bool,
     pub st: u16,
     /// Hardware status bits: 1 XM, 2 SB, 4 SR, 8 MP.
     pub hst: u8,
@@ -135,7 +139,7 @@ impl Cpu {
         let mut taken = true;
 
         match inst {
-            Inst::Alu(op, field) => self.alu(op, field),
+            Inst::Alu(op, field) => self.alu(op, field)?,
             _ if inst.is_test() => {
                 taken = self.test(inst);
                 self.carry = taken;
@@ -288,7 +292,8 @@ impl Cpu {
                 set_field(&mut self.regs[Reg::C as usize], Field::X, p, old.into());
             }
             Inst::ClearHst(mask) => self.hst &= !mask,
-            Inst::SetHex => {}
+            Inst::SetHex => self.decimal = false,
+            Inst::SetDec => self.decimal = true,
             Inst::OutC => self.out = self.regs[Reg::C as usize] as u16 & 0xFFF,
             _ => return Err(Trap::Unimplemented(inst)),
         }
@@ -333,17 +338,42 @@ impl Cpu {
         (0..len).for_each(|i| f(self, i, (start + i) as u8));
     }
 
-    fn alu(&mut self, op: Alu, field: Field) {
+    fn alu(&mut self, op: Alu, field: Field) -> Result<(), Trap> {
         let p = self.p;
         let regs = self.regs;
         let get = |r: Reg| get_field(regs[r as usize], field, p);
         let bits = 4 * field.span(p).1;
         let max = u64::MAX >> (64 - bits);
+        let decimal = self.decimal;
+        if decimal {
+            let operands = match op {
+                Alu::Add(d, s) | Alu::Sub(d, s) | Alu::RevSub(d, s) => [get(d), get(s)],
+                Alu::Inc(d) | Alu::Dec(d) | Alu::Neg(d) | Alu::Not(d) => [get(d), 0],
+                _ => [0, 0],
+            };
+            if operands.iter().any(|value| !is_decimal(*value)) {
+                return Err(Trap::NotDecimal);
+            }
+        }
         let add = |a: u64, b: u64| {
+            if decimal {
+                let (sum, carry) = add_decimal(a, b, bits / 4);
+                return (sum, Some(carry));
+            }
             let sum = u128::from(a) + u128::from(b);
             (sum as u64, Some(sum > u128::from(max)))
         };
-        let sub = |a: u64, b: u64| (a.wrapping_sub(b), Some(a < b));
+        // The nines complement.
+        let nines = |a: u64| (0x9999_9999_9999_9999 & max) - a;
+        let sub = |a: u64, b: u64| {
+            if decimal {
+                // Adding the complement and 1 gives no carry if there is a borrow.
+                let (sum, carry) = add_decimal(a, nines(b), bits / 4);
+                let (sum, more) = add_decimal(sum, 1, bits / 4);
+                return (sum, Some(!(carry || more)));
+            }
+            (a.wrapping_sub(b), Some(a < b))
+        };
 
         let (dest, (value, carry)) = match op {
             Alu::Add(d, s) => (d, add(get(d), get(s))),
@@ -353,6 +383,7 @@ impl Cpu {
             Alu::Dec(d) => (d, sub(get(d), 1)),
             // Carry is set if the field is not zero, just like a borrow.
             Alu::Neg(d) => (d, sub(0, get(d))),
+            Alu::Not(d) if decimal => (d, (nines(get(d)), Some(false))),
             Alu::Not(d) => (d, (!get(d), Some(false))),
             Alu::Zero(d) => (d, (0, None)),
             Alu::Copy(d, s) => (d, (get(s), None)),
@@ -370,6 +401,7 @@ impl Cpu {
         };
         set_field(&mut self.regs[dest as usize], field, p, value);
         self.carry = carry.unwrap_or(self.carry);
+        Ok(())
     }
 
     fn test(&self, inst: Inst) -> bool {
@@ -400,4 +432,20 @@ impl Cpu {
     pub fn ptr(&self, ptr: Ptr) -> u32 {
         self.ptrs[ptr as usize]
     }
+}
+
+fn is_decimal(value: u64) -> bool {
+    (0..16).all(|i| value >> (4 * i) & 0xF <= 9)
+}
+
+/// Adds numbers of so many decimal digits. Returns whether there was a carry.
+fn add_decimal(a: u64, b: u64, digits: u32) -> (u64, bool) {
+    let mut carry = 0;
+    let mut sum = 0;
+    for shift in (0..digits).map(|i| 4 * i) {
+        let digit = (a >> shift & 0xF) + (b >> shift & 0xF) + carry;
+        carry = u64::from(digit > 9);
+        sum |= (digit - 10 * carry) << shift;
+    }
+    (sum, carry == 1)
 }

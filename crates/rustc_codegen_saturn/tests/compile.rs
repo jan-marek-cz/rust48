@@ -943,6 +943,20 @@ fn arguments(root: &Path, libs: &Path, opt_level: &str) {
         assert_eq!(left, expected, "{size}");
     }
 
+    let numbers = [number(-314_159, -5), number(35, -1)];
+    let left = run(source, "real", &[], &numbers).stack;
+    let results = [(35_841, -5), (-664_159, -5), (1_887_155, -6)].map(|(m, e)| number(m, e));
+    let mut expected = results.to_vec();
+    expected.push(number(-897_597_142_857, -12));
+    expected.push(text("Less false 3.5 None None 0"));
+    assert_eq!(left, expected);
+    let left = run(source, "real", &[], &[number(5, 0), number(1, 0)]).stack;
+    assert_eq!(left[..2], [number(5, 0), number(1, 0)]);
+    let Some(Text(message)) = left.last() else {
+        panic!("{left:?}");
+    };
+    assert!(message.ends_with(b"the real number is too large"));
+
     // An argument, but not enough memory: the stack stays as it is.
     let much = "-Clink-arg=--stack=130000";
     let nothing = run(source, "silent", &[much], &stack);
@@ -953,6 +967,9 @@ fn arguments(root: &Path, libs: &Path, opt_level: &str) {
         let left = run(&example("prime"), "prime", &[], &[number(from, 0)]).stack;
         assert_eq!(left, [number(to, 0)]);
     }
+    let numbers = [(1, 0), (25, -1), (-3, 0), (1, 1)].map(|(m, e)| number(m, e));
+    let left = run(&example("average"), "average", &[], &numbers).stack;
+    assert_eq!(left, [number(2_625, -3)]);
     let template = root.join("template/src/main.rs");
     let left = run(&template, "template", &[], &[number(-12, 0)]).stack;
     assert_eq!(left, [number(144, 0)]);

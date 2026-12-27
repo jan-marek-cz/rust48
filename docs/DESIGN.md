@@ -187,7 +187,11 @@ calculator yet.
   so the loader first checks that there is so much memory that no garbage collection
   can happen. Without output, these programs leave no empty string.
 - `hp48_rt::Real` holds the calculator's real numbers: 12 decimal digits. It converts
-  to and from integers with a power of 10, and prints. It has no arithmetic.
+  to and from integers with a power of 10, prints, compares and computes. `+`, `-`, `*`
+  and `/` are routines of our own in the CPU's decimal mode, see `real.s`. Entries for
+  ROM routines exist, but they do not say how much of the return stack these need, and
+  the one that rounds can jump to the system's error handling. On average, an addition
+  takes 970 cycles, a multiplication 2,280 and a division 3,120. That is 0.2 to 0.8 ms.
 - The simulator has a keyboard, a display and a clock for tests. `examples/draw`,
   which uses all three, also works in Emu48 with a real ROM.
 
