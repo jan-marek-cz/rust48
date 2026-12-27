@@ -27,7 +27,9 @@ mod milestone1;
 const PANIC: &str = "__ferrosat_panic";
 /// Stops the simulator with an illegal instruction (0E8x).
 const RUNTIME: &str = ".global __ferrosat_panic\n GOVLNG #FFFF0\n\
-                       .global __ferrosat_panic_in_core\n GOVLNG #FFFF0";
+                       .global __ferrosat_panic_in_core\n GOVLNG #FFFF0\n\
+                       .global __hp48_overflowed\n GOVLNG #FFFF0\n\
+                       .global __hp48_state\n BSS 8";
 
 /// Directories with `core` and the other libraries, compiled by this backend.
 static LIBS: LazyLock<PathBuf> = LazyLock::new(|| build_libs("debug", "0"));
@@ -116,7 +118,7 @@ fn compile_with(
     entries.push(PANIC);
     let libs = ["core", "upstream", "panic_handler"]
         .map(|name| std::fs::read(libs.join(format!("lib{name}.rlib"))).unwrap());
-    let mut sources = vec![asm.as_str(), RUNTIME];
+    let mut sources = vec![asm.as_str(), RUNTIME, saturn_asm::hp48::ENTER];
     for lib in &libs {
         sources.extend(saturn_asm::objects(lib).unwrap());
     }
@@ -591,11 +593,16 @@ fn programs_for_the_calculator() {
                 // Too big for the calculator's memory if hardly optimised.
                 if kind == "optimised" {
                     scope.spawn(move || arguments(root, libs, opt_level));
+                    for stack in [1700, 1712, 1724] {
+                        scope.spawn(move || overflow(libs, opt_level, stack));
+                    }
                     interactive(libs, opt_level);
                     let text = "Run 1, 16 checks\nAll OK";
                     assert_eq!(check("math", &[]), output(text));
                 }
                 assert_eq!(check("exit", &[]), output("exit works"));
+                let text = "1 to 20: 210\npanicked: stack overflow";
+                assert_eq!(check("overflow", &[]), output(text));
                 let text = "Before the bad index\npanicked: overflow, bad index or similar";
                 assert_eq!(check("index", &[]), output(text));
                 let text = check("message", &[]);
@@ -609,6 +616,62 @@ fn programs_for_the_calculator() {
             });
         }
     });
+}
+
+/// Goes deeper and deeper. At every depth, the program must either work or notice that
+/// the stack is full. It may never overwrite anything.
+fn overflow(libs: &Path, opt_level: &str, stack: u32) {
+    let name = format!("deep-{stack}");
+    let number = |n: u32| hp48::Object::Real(Real::new(n.into(), 0).unwrap().to_bits());
+    let args = [
+        "--cfg=case=\"deep\"",
+        &format!("-Clink-arg=--stack={stack}"),
+        // Just enough, so that the program's data is right below.
+        "-Clink-arg=--output=65",
+    ];
+    let first = [number(0), number(0)];
+    let source = fixture("program");
+    let look = &mut |_: &hp48::Display| ();
+    run_interactive(libs, opt_level, &source, &name, &args, &first, &[], look);
+    let file = std::fs::read(libs.join(format!("{name}.hp48"))).unwrap();
+    let object = hp48::object(&file).unwrap();
+    for what in 0..8 {
+        let mut works = 0;
+        let mut fails = 0;
+        for depth in 0..60 {
+            let args = [number(what), number(depth)];
+            let run = hp48::run_with(&object, 0x81001, 100_000_000, &args, &[], look).unwrap();
+            assert!(run.return_levels <= hp48::MAX_RETURN_LEVELS);
+            let Some(hp48::Object::Text(text)) = run.stack.last() else {
+                panic!("no text: {:?}", run.stack);
+            };
+            let text = String::from_utf8(text.clone()).unwrap();
+            let start = "0123456789012345678901234567890123456789 ";
+            // These print the number down there.
+            let result = match what {
+                4 | 7 => (1..=depth).fold(1000, |x, n| x ^ n),
+                _ => 1000,
+            };
+            if run.stack.len() == 1 {
+                assert_eq!(text, format!("{start}{result}"), "{what} {depth}");
+                assert_eq!(fails, 0, "{what} {depth}: less was too much");
+                works += 1;
+            } else {
+                assert_eq!(
+                    text,
+                    format!("{start}panicked: stack overflow"),
+                    "{what} {depth}"
+                );
+                assert_eq!(run.stack[..2], args);
+                fails += 1;
+            }
+        }
+        println!("{name} {what}: {works} work, {fails} do not");
+        assert!(
+            works > 0 && fails > 0,
+            "{what}: {works} work, {fails} do not"
+        );
+    }
 }
 
 /// Draws slowly, but so simply that it must be right.

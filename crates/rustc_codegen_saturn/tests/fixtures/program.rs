@@ -60,3 +60,94 @@ fn main() {
     let mut steps = (0..3u32).step_by(black_box(0));
     print!("{:?}", steps.next());
 }
+
+/// Goes down with small steps, as deep as the number on level 1 says, and there does
+/// what the one on level 2 says.
+#[cfg(case = "deep")]
+#[unsafe(no_mangle)]
+fn main() {
+    use hp48_rt::stack::{self, Object};
+
+    #[derive(Clone, Copy)]
+    struct Big([u32; 40]);
+
+    #[inline(never)]
+    fn sum(big: Big) -> u32 {
+        big.0.iter().sum()
+    }
+
+    /// Calls nothing, but has a large frame.
+    #[inline(never)]
+    fn leaf(x: u32) -> u32 {
+        let mut all = [x; 50];
+        let mut i = 1;
+        while i < 50 {
+            all[black_box(i)] ^= all[i - 1];
+            i += 1;
+        }
+        all[49] ^ all[48]
+    }
+
+    #[inline(never)]
+    fn frames(n: u32, x: u32) -> u32 {
+        let all = black_box([x; 30]);
+        if n == 0 { all[7] } else { frames(n - 1, x) ^ all[n as usize] ^ x }
+    }
+
+    /// Never returns, so these are only jumps.
+    #[inline(never)]
+    fn forever(n: u32, x: u32) -> ! {
+        if n == 0 {
+            print!("{x}");
+            hp48_rt::exit();
+        }
+        forever(n - 1, black_box(x))
+    }
+
+    fn many(x: u32) -> [u32; 60] {
+        black_box([x; 60])
+    }
+
+    trait Down {
+        fn down(&self, n: u32, x: u32) -> u32;
+    }
+    impl Down for u8 {
+        fn down(&self, n: u32, x: u32) -> u32 {
+            if n == 0 { x } else { black_box(self as &dyn Down).down(n - 1, x) }
+        }
+    }
+
+    #[inline(never)]
+    fn at_the_bottom(what: u32, x: u32) -> u32 {
+        match what {
+            0 => x,
+            1 => sum(black_box(Big([x; 40]))) / 40,
+            2 => leaf(x),
+            3 => frames(3, x),
+            4 => forever(9, x),
+            5 => black_box(many as fn(u32) -> [u32; 60])(x)[59],
+            6 => 1u8.down(5, x),
+            // Formatting has some of the largest frames.
+            _ => {
+                print!("{x:?}");
+                hp48_rt::exit()
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn deep(n: u32, what: u32, x: u32) -> u32 {
+        if n == 0 { at_the_bottom(what, x) } else { deep(n - 1, what, x ^ n) ^ n }
+    }
+
+    let mut next = || {
+        let Some(Object::Real(number)) = stack::pop() else {
+            panic!("no number");
+        };
+        number.to_int().unwrap() as u32
+    };
+    let (n, what) = (next(), next());
+    print!("0123456789012345678901234567890123456789 ");
+    let x = deep(n, what, 1000);
+    print!("{x}");
+}

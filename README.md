@@ -59,6 +59,7 @@ way, there. Expected results:
 | `math` | `Run 1, 16 checks` and `All OK`, every time |
 | `message` | `Before the panic`, the place in the source, `the answer is 42` |
 | `index` | `Before the bad index`, `panicked: overflow, bad index or similar` |
+| `overflow` | `1 to 20: 210`, `panicked: stack overflow` |
 | `exit` | `exit works` |
 | `nomem` | no text, but the error "Insufficient Memory" (needs a calculator with at most 128 KB) |
 

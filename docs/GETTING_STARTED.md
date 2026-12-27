@@ -143,9 +143,10 @@ cp target/saturn-hp48-none/debug/square square.hp
 - **`panicked: overflow, bad index or similar`**: a check failed. It has no line number.
 - **`panicked in core`**: Rust's library got something that it cannot handle. Set
   `opt-level = 1` in `Cargo.toml` to see the whole message.
-- **Strange results or a crash**: maybe the stack of the program is too small. It has
-  4096 bytes, and nothing notices when that is not enough. The output has 1024 bytes, and
-  the rest is lost. To change both, make a file `build.rs` next to `Cargo.toml`:
+- **`panicked: stack overflow`**: calls went too deep, or the functions have too many
+  or too large local variables. The stack has 4096 bytes.
+- **The end of the text is missing**: the output has 1024 bytes, and the rest is lost.
+- To change both sizes, make a file `build.rs` next to `Cargo.toml`:
 
   ```rust
   fn main() {

@@ -34,7 +34,6 @@ Only if a program needs it:
 
 ## 4. Safety and power
 
-- [ ] Notice a stack overflow. Now it overwrites the output, then the program.
 - [ ] Sleep in `time::pause` and `Repeat`, not only in `keys::wait`.
 
 ## On a real HP 48G+

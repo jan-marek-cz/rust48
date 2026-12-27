@@ -32,7 +32,7 @@ use rustc_middle::ty::{self, Instance, InstanceKind, ShimKind, Ty, TyCtxt};
 use rustc_span::{RemapPathScopeComponents, Span, Spanned, Symbol};
 
 use crate::data::{Address, Data};
-use crate::emit::{Emitter, Reg, State, VIRTUAL, home, opposite};
+use crate::emit::{Emitter, Entry, Reg, State, VIRTUAL, home, opposite};
 use crate::frame::{Layout, Locals, Moves, has_no_effect, unused_locals, weights};
 use crate::place::{Base, Slot};
 
@@ -66,6 +66,8 @@ pub struct Lowering<'a, 'tcx> {
     /// address goes if the function has to `save` it.
     return_slot: i64,
     save: bool,
+    /// See `Entry`.
+    check: bool,
     live_in: IndexVec<BasicBlock, DenseBitSet<Local>>,
     /// Blocks that are never reached.
     impossible: DenseBitSet<BasicBlock>,
@@ -163,6 +165,7 @@ pub fn lower<'tcx>(
         frame: 0,
         return_slot: 0,
         save: false,
+        check: false,
         live_in: IndexVec::new(),
         impossible: DenseBitSet::new_empty(body.basic_blocks.len()),
         weights: IndexVec::new(),
@@ -257,6 +260,8 @@ pub fn lower<'tcx>(
     }
 
     fx.save = calls && returns;
+    // Without a return, a call that is only a jump can lead here again, too.
+    fx.check = calls || !returns;
     if fx.save {
         reserved.push(return_slot);
     }
@@ -464,7 +469,12 @@ impl<'tcx> Lowering<'_, 'tcx> {
         let body = self.body;
         self.panics = false;
         self.starts = IndexVec::from_elem(None, &body.basic_blocks);
-        self.out.enter(self.return_slot, self.save);
+        self.out.enter(Entry {
+            frame: self.frame,
+            return_slot: self.return_slot,
+            save: self.save,
+            check: self.check,
+        });
         self.out.new_statement();
         if let Some(tuple) = body.spread_arg {
             let tuple = self.place(tuple.into())?;
@@ -2170,6 +2180,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
         let mut copies = vec![];
         let mut others = vec![];
         for (to, value) in args {
+            self.out.reach(to.offset);
             let bytes = to.layout.size.bytes();
             match &value {
                 _ if bytes == 0 => {}
@@ -2263,7 +2274,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
         let end = &data.terminator;
         match &end.kind {
             TerminatorKind::Goto { target, .. } => self.goto(*target),
-            TerminatorKind::Return => self.out.leave(self.return_slot, self.save),
+            TerminatorKind::Return => self.out.leave(),
             TerminatorKind::Unreachable => self.panic(),
             // The optimizer uses this for panics inside `core`.
             TerminatorKind::UnwindTerminate(_) => {

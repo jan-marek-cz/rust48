@@ -78,7 +78,12 @@ directory, for example `core/src/str/mod.rs`.
 - There is no indirect GOSUB. A call through a pointer calls a `PC=C`.
 - `#[track_caller]` functions get a pointer to the location as a hidden last
   argument. Closures get the fields of their argument tuple one by one.
-- Nothing checks for stack overflow yet.
+- Every function that calls others checks for stack overflow first. The routine for
+  that also saves the return address, so the check takes about 1 to 3 % more code and
+  at most 3 % more time in the examples (see `enter.s`). Functions that need more than
+  64 bytes say how much. Small ones that call nothing do not check, and the stack has
+  128 bytes below its limit for them. An overflow is a panic that starts again at the
+  top of the stack, because nobody returns. The arguments of a program stay.
 - `extern "C"` means the same convention: the HP 48 has no platform C ABI, and
   rustc panics if asked for one on an unknown architecture (see `abi.rs`).
 

@@ -14,6 +14,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Write};
 
+use saturn_asm::hp48::SMALL_FRAME;
+
 /// Frame offsets from here on belong to locals without a slot, which only exist
 /// in registers. If one has to be loaded after all, it goes to `spilled`: the
 /// code is then wrong, and must be generated again with a slot for that local.
@@ -75,6 +77,22 @@ impl State {
     }
 }
 
+/// How a function starts.
+#[derive(Default)]
+pub struct Entry {
+    /// The size of its frame, with arguments and result.
+    pub frame: i64,
+    /// Where D1 points then.
+    pub return_slot: i64,
+    /// Whether to save the return address there. Functions that call others have to:
+    /// it comes on the hardware stack, which has only 8 levels, and interrupts need
+    /// some of them.
+    pub save: bool,
+    /// Whether it can call something that calls it again, so that it has to check
+    /// for stack overflow.
+    pub check: bool,
+}
+
 #[derive(Default)]
 pub struct Emitter {
     text: String,
@@ -90,6 +108,10 @@ pub struct Emitter {
     /// The same, during the current statement.
     exposed_now: Vec<(i64, i64)>,
     pub spilled: BTreeSet<i64>,
+    /// The lowest frame offset that the code uses. It is negative if it calls others,
+    /// whose arguments are below the frame.
+    lowest: i64,
+    entry: Entry,
     /// How many of the registers for locals this function uses, the first ones.
     pub homes: usize,
     labels: usize,
@@ -177,7 +199,27 @@ fn range((offset, bytes): (i64, u64)) -> (i64, i64) {
 impl Emitter {
     /// The code, and the shared routines that it needs.
     pub fn finish(self) -> (String, BTreeMap<String, String>) {
-        (self.text, self.shared)
+        let Entry {
+            frame,
+            return_slot,
+            save,
+            check,
+        } = self.entry;
+        // How far it goes below D1.
+        let need = return_slot - self.lowest;
+        let small = i64::from(SMALL_FRAME);
+        // The routines are in `enter.s`.
+        let large = |name| format!(" LC(5) #{need:X}\n .call {name}\n");
+        let start = if save && need <= small {
+            " .call __ferrosat_enter\n".into()
+        } else if save {
+            large("__ferrosat_enter_large")
+        } else if check || frame - self.lowest > small {
+            large("__ferrosat_check")
+        } else {
+            String::new()
+        };
+        (start + &self.text, self.shared)
     }
 
     /// Emits an instruction, and forgets what it overwrites.
@@ -280,21 +322,23 @@ impl Emitter {
         self.c_free && slots.iter().all(|slot| slot.0 < VIRTUAL)
     }
 
-    /// Starts a function, with D1 at `return_slot`. Functions that call others
-    /// have to `save` their return address there: it comes on the hardware
-    /// stack, which has only 8 levels, and interrupts need some of them.
-    pub fn enter(&mut self, return_slot: i64, save: bool) {
-        self.state.cursor = return_slot;
-        if save {
-            self.ops(&["C=RSTK", "DAT1=C A"]);
-        }
+    /// Starts a function. `finish` writes the code for that, when it is known how
+    /// much stack the function needs.
+    pub fn enter(&mut self, entry: Entry) {
+        self.state.cursor = entry.return_slot;
+        self.entry = entry;
+    }
+
+    /// Notes that the code uses the stack down to this frame offset.
+    pub fn reach(&mut self, offset: i64) {
+        self.lowest = self.lowest.min(offset);
     }
 
     /// Undoes `enter` and returns.
-    pub fn leave(&mut self, return_slot: i64, saved: bool) {
+    pub fn leave(&mut self) {
         self.new_statement();
-        self.seek(return_slot, Some(Reg::C));
-        if saved {
+        self.seek(self.entry.return_slot, Some(Reg::C));
+        if self.entry.save {
             self.ops(&["C=DAT1 A", "RSTK=C"]);
         }
         self.op("RTN");
@@ -313,6 +357,7 @@ impl Emitter {
     /// Points D1 at a frame offset. `dead` can be overwritten.
     pub fn seek(&mut self, offset: i64, dead: Option<Reg>) {
         assert!(offset < VIRTUAL, "this local has no slot");
+        self.reach(offset);
         let c = self.c_is_free();
         let dead = if c { Some(Reg::C) } else { dead };
         if offset != self.state.cursor {
