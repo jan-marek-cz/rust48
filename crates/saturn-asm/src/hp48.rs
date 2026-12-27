@@ -9,6 +9,7 @@ pub const SAVPTR: u32 = 0x0679B;
 pub const MAKE_N: u32 = 0x05B7D;
 pub const SHRINK: u32 = 0x16671;
 pub const GP_PUSH_A: u32 = 0x54266;
+pub const GET_TIME: u32 = 0x0130E;
 
 /// Objects start with the address of their prolog.
 pub const DOCOL: u32 = 0x02D9D;
@@ -81,6 +82,7 @@ pub fn object(sources: &[&str], memory: Memory) -> Result<Vec<u8>, String> {
             ("{KEYSTATE}", ADDR_KEYSTATE),
             ("{ATTNFLG}", ADDR_ATTNFLG),
             ("{IRAM@}", IRAM),
+            ("{GetTime++}", GET_TIME),
         ],
     );
     let mut sources = sources.to_vec();

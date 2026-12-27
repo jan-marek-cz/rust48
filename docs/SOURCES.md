@@ -12,6 +12,7 @@ them or from any emulator, and the documents themselves are not in this repo.
 | Jim Donnelly (HP), ["HP 48 Supported Entries"](https://www.hpcalc.org/hp48/programming/entries/48entry.zip) | addresses of ROM routines and prologs |
 | ["48GX Entries (Modified)"](https://www.hpcalc.org/hp48/programming/entries/entries.zip) | what `SAVPTR`, `GETPTR`, `MAKE$N`, `Shrink$` and `GPPushA` expect, return and change |
 | Jim Donnelly, ["Introduction to System RPL and Assembly Language"](https://www.hpcalc.org/hp48/docs/programming/jdsysasm.zip), chapters 10 and 11 | cross-check of these routines, file header, state of RPL |
+| ["SX to GX"](https://www.hpcalc.org/hp48/docs/programming/sx2gx.txt), section on delay loops | the clock: what `GetTime++` returns and changes, and its return stack levels |
 | HP, ["HP48 RAM Entries"](https://www.hpcalc.org/hp48/programming/entries/ram_adr.zip) | how to find the variables for display and keys in every ROM version |
 | Joe Ervin, ["HP48SX Keyboard Input"](https://www.hpcalc.org/hp48/docs/programming/input.zip) | the system's key queue, key codes, table of pressed keys, interrupt handler |
 | Donnelly's book, chapters 6, 7 and 11 | display commands, second source for the table of pressed keys and the ON key |

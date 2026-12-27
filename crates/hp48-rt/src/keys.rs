@@ -5,6 +5,8 @@
 //! system is slow at this, so while a key is down, programs run at a fraction of
 //! their speed.
 
+use crate::time::{TICKS_PER_SECOND, ticks};
+
 /// The keys, from left to right and then down, by what is printed on them without
 /// a shift.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,4 +127,55 @@ fn press(code: u8) -> Option<Press> {
         key,
         shift: Shift::None,
     })
+}
+
+/// Repeats what a key does while it is down, but not if it is only pressed for a
+/// short time.
+///
+/// ```ignore
+/// let press = keys::wait();
+/// let mut repeat = Repeat::new(press.key, TICKS_PER_SECOND / 30);
+/// loop {
+///     step(press.key);
+///     if !repeat.wait() {
+///         break;
+///     }
+/// }
+/// ```
+pub struct Repeat {
+    key: Key,
+    interval: u32,
+    /// When the current wait started, and how long it takes.
+    start: u32,
+    length: u32,
+}
+
+impl Repeat {
+    /// The delay before the first repetition, like the one of the system.
+    const DELAY: u32 = TICKS_PER_SECOND * 3 / 10;
+
+    /// For a key that was just pressed. The interval is in ticks. The system notices
+    /// late that a key is up, so with short intervals there are some repetitions
+    /// too many.
+    pub fn new(key: Key, interval: u32) -> Self {
+        Repeat {
+            key,
+            interval,
+            start: ticks(),
+            length: Self::DELAY,
+        }
+    }
+
+    /// Waits for the next repetition. Returns false when the key is up.
+    pub fn wait(&mut self) -> bool {
+        while is_down(self.key) {
+            let now = ticks();
+            if now.wrapping_sub(self.start) >= self.length {
+                self.start = now;
+                self.length = self.interval;
+                return true;
+            }
+        }
+        false
+    }
 }

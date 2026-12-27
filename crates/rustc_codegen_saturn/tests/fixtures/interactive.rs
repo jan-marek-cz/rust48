@@ -54,3 +54,26 @@ fn main() {
         println!("{:?}", press.key);
     }
 }
+
+/// Prints how often every key was repeated, and at the end how long a pause was.
+#[cfg(case = "repeat")]
+#[unsafe(no_mangle)]
+fn main() {
+    use hp48_rt::time::{TICKS_PER_SECOND, pause, ticks};
+    let start = ticks();
+    pause(TICKS_PER_SECOND / 2);
+    let pause = ticks().wrapping_sub(start);
+    loop {
+        let press = keys::wait();
+        if press.key == Key::On {
+            println!("{pause}");
+            return;
+        }
+        let mut repeat = keys::Repeat::new(press.key, TICKS_PER_SECOND / 20);
+        let mut count = 0;
+        while repeat.wait() {
+            count += 1;
+        }
+        println!("{count}");
+    }
+}

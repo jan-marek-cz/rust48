@@ -21,6 +21,7 @@
 
 pub mod keys;
 pub mod screen;
+pub mod time;
 
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;

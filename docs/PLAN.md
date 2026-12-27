@@ -221,19 +221,24 @@ results in the simulator and, on 2026-12-27, in Emu48 for Android with a real RO
 - `hp48_rt::keys`: the system's interrupt handler still handles the keyboard.
   `next` and `wait` take keys from its queue, `is_down` reads its table of keys, and
   ON is its counter for that key. So ON and C still stop a program that hangs.
-- The simulator has a keyboard and a display for tests. This part and
-  `examples/draw` have only run there, not with a real ROM.
+- `hp48_rt::time`: the system's clock, 8192 ticks per second.
+- `keys::Repeat`: repeats a key after 0.3 s. The system notices up to 1/16 s late that
+  a key is up, so without this delay a short press moved the cursor in
+  `examples/draw` by several pixels.
+- The simulator has a keyboard, a display and a clock for tests. `examples/draw` also
+  drew and ended properly in Emu48 with a real ROM. The clock and `Repeat` have only
+  run in the simulator.
 
 Next:
 
 - Run `hello` and `examples/checks` on an HP 48G+.
-- Run `examples/draw` in the emulator.
+- Run `examples/draw` with `Repeat` in the emulator.
 - Run a stored program many times, and compare `MEM` before and after.
 - Compare the simulator's cycle counts with the real time.
 
 Not done:
 
-- Programs cannot read values from the calculator's stack, or measure time.
+- Programs cannot read values from the calculator's stack.
 - Waiting for a key does not save power. While a key is down, the system's handler
   takes up to 75% of the time, according to its documentation.
 - Drawing is slow: about 3 ms for a character, 0.4 ms for a byte of a filled

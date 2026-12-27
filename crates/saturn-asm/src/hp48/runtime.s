@@ -243,3 +243,25 @@ shifted:
  C=R0
  D1=C
  RTN
+*
+* fn __hp48_ticks() -> u64
+* The system's clock, 13 nibbles. The ROM routine needs four levels of the return
+* stack, so this must not use any.
+.global __hp48_ticks
+ C=RSTK
+ DAT1=C A
+ CD1EX
+ R0=C
+ GOSBVL #{GetTime++}
+ A=0 W
+ P= 12
+ A=C WP
+ P= 0
+ C=R0
+ D1=C
+ D1=D1+ 8
+ DAT1=A W
+ D1=D1- 8
+ C=DAT1 A
+ RSTK=C
+ RTN

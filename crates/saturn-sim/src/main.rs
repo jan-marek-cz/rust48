@@ -5,10 +5,7 @@
 
 use std::process::ExitCode;
 
-use saturn_sim::hp48::{Event, Outcome, object, run_with_keys};
-
-/// Of an HP 48G. Cycle counts are not checked against hardware yet.
-const CYCLES_PER_SECOND: u64 = 4_000_000;
+use saturn_sim::hp48::{CYCLES_PER_SECOND, Event, Outcome, object, run_with_keys};
 
 fn main() -> ExitCode {
     match start() {

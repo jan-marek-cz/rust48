@@ -6,8 +6,9 @@
 #![no_main]
 
 use core::fmt::Write;
-use hp48_rt::keys::{self, Key};
+use hp48_rt::keys::{self, Key, Repeat};
 use hp48_rt::screen::{CHAR_HEIGHT, HEIGHT, Screen, WIDTH};
+use hp48_rt::time::TICKS_PER_SECOND;
 
 /// The first row below the text.
 const TOP: i32 = CHAR_HEIGHT + 1;
@@ -48,7 +49,7 @@ fn main() {
             Key::On => return,
             _ => continue,
         };
-        // Go on while the key is down.
+        let mut repeat = Repeat::new(press.key, TICKS_PER_SECOND / 30);
         loop {
             x = (x + dx).clamp(0, WIDTH - 1);
             y = (y + dy).clamp(TOP, HEIGHT - 1);
@@ -58,7 +59,7 @@ fn main() {
             screen.invert(x - 1, y, 3, 1);
             screen.show();
             screen.invert(x - 1, y, 3, 1);
-            if !keys::is_down(press.key) {
+            if !repeat.wait() {
                 break;
             }
         }

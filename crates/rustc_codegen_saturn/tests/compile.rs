@@ -727,6 +727,26 @@ fn interactive(libs: &Path, opt_level: &str) {
     expected += "On None false false\n";
     assert_eq!(start("keys", &events).0, output(expected));
 
+    // Down for 0.25 s, 1 s, and very shortly.
+    let ms = |ms| ms * (hp48::CYCLES_PER_SECOND / 1000);
+    let events = [
+        (ms(1000), Press(1)),
+        (ms(1250), Release(1)),
+        (ms(2000), Press(2)),
+        (ms(3000), Release(2)),
+        (ms(4000), Press(3)),
+        (ms(4001), Release(3)),
+        (ms(5000), Press(hp48::ON)),
+    ];
+    let hp48::Outcome::Output(text) = start("repeat", &events).0 else {
+        panic!("no output");
+    };
+    let numbers: Vec<u32> = text.lines().map(|line| line.parse().unwrap()).collect();
+    assert_eq!((numbers[0], numbers[2]), (0, 0), "{text}");
+    // After 0.3 s, and then 20 times per second.
+    assert!((13..=15).contains(&numbers[1]), "{text}");
+    assert!((4096..4200).contains(&numbers[3]), "{text}");
+
     // The queue has space for 15 keys, and ON comes first.
     let mut events: Vec<_> = (1..=20).map(|key| (300_000, Press(key))).collect();
     events.push((300_000, Press(hp48::ON)));

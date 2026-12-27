@@ -7,8 +7,8 @@
 
 use saturn_asm::hp48::{
     ADDR_ADISP, ADDR_ATTNFLG, ADDR_KEYBUFFER, ADDR_KEYSTATE, ATTNFLGCLR, CLR_DA1_IS_STAT,
-    CLR_DAS_OK, DOCODE, DOCOL, DOCSTR, ERRJMP, ERRSET, ERRTRAP, FLUSHKEYS, GARBAGE, GP_PUSH_A,
-    HEADER, IRAM, MAKE_N, RECLAIMDISP, SAVPTR, SEMI, SHRINK, TURNMENUOFF,
+    CLR_DAS_OK, DOCODE, DOCOL, DOCSTR, ERRJMP, ERRSET, ERRTRAP, FLUSHKEYS, GARBAGE, GET_TIME,
+    GP_PUSH_A, HEADER, IRAM, MAKE_N, RECLAIMDISP, SAVPTR, SEMI, SHRINK, TURNMENUOFF,
 };
 use saturn_asm::{Ptr, Reg};
 
@@ -50,6 +50,11 @@ const ABUFF: u32 = DATA_STACK + 0x101;
 /// Its contents, after the prolog, length, height and width.
 const PIXELS: u32 = ABUFF + 20;
 const DOGROB: u32 = 0x02B1E;
+
+/// Of an HP 48G. Cycle counts are not checked against hardware yet.
+pub const CYCLES_PER_SECOND: u64 = 4_000_000;
+/// The system's clock when a program starts. The low 32 bits soon wrap.
+const START_TICKS: u64 = 0x1_2345_FFFF_F000;
 
 pub const ON: u8 = 45;
 /// Which key each bit of the system's state of the keyboard belongs to, from the
@@ -498,6 +503,15 @@ impl Rom {
                 cpu.mem.write(state[1] - 5, 5, object.into());
                 set(cpu, Reg::B, state[2]);
                 set(cpu, Reg::D, state[3] - 1);
+            }
+            GET_TIME => {
+                // It needs three more, and then interrupts need their share.
+                assert!(cpu.rstk.depth() <= MAX_RETURN_LEVELS - 3);
+                cpu.cycles += 2000;
+                let ticks = START_TICKS + cpu.cycles * 8192 / CYCLES_PER_SECOND;
+                spoil(cpu, &all, &[Ptr::D1]);
+                cpu.regs[Reg::C as usize] = GARBAGE_WORD & !(u64::MAX >> 12) | ticks;
+                cpu.p = 7;
             }
             pc => panic!("jump to {pc:05X}, which is not a known ROM routine"),
         }
