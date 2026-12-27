@@ -64,6 +64,14 @@ Bounds checks, overflow checks and the like jump straight to
 `__ferrosat_panic`, without a message. `panic!` goes through `core` to the
 program's `#[panic_handler]`, with message and location.
 
+With `-Copt-level=2` or more, panics whose location is inside `core` jump to
+`__ferrosat_panic_in_core`, and `hp48-rt` prints "panicked in core". Their messages
+say more about `core` than about the program, and brought the formatting code into
+every program. Panics that `core` blames on its caller, like `unwrap`, slice ranges
+and `RefCell` borrows, keep message and location. A few mistakes of the program
+lose theirs, for example `step_by(0)` or an overflow in `pow`. Paths of source files start with the crate's
+directory, for example `core/src/str/mod.rs`.
+
 ### Frames and calls
 
 - Rust uses its own stack in RAM. The 8-level hardware return stack (RSTK) is
@@ -75,6 +83,8 @@ program's `#[panic_handler]`, with message and location.
   address, and the arguments, each aligned to 4 bytes. D1 points at the return
   address's slot at the call and at the return. Passing arguments in registers
   can come later.
+- Calls of functions that do not return are jumps, so that a panic does not fill
+  the return stack.
 - Every register may be changed by a call. P must be 0 on entry and return.
 - There is no indirect GOSUB. A call through a pointer calls a `PC=C`.
 - `#[track_caller]` functions get a pointer to the location as a hidden last
@@ -209,7 +219,19 @@ In the first version, that was 78,334 and 130,718.
   | `message` | 27,189 | 10,407 | 665,135 | 298,414 |
   | `draw` | 35,658 | 17,837 | | |
 
-  Most of what is left in `hello` is `core::fmt`.
+- **Shorter panics.** What the short text for panics inside `core`, and shorter
+  paths, changed after that:
+
+  | Program | Bytes before | Bytes now |
+  | --- | ---: | ---: |
+  | `exit` | 10,349 | 2,859 |
+  | `index` | 10,557 | 5,831 |
+  | `hello` | 10,980 | 6,301 |
+  | `message` | 10,407 | 8,769 |
+  | `math` | 15,099 | 11,708 |
+  | `draw` | 17,837 | 15,970 |
+
+  A program with a message of its own still needs the code that prints it.
 
   Random programs with loops, checked arithmetic, closures and arrays gave the same
   results as on the host, over 30,000 calls at each of two optimization levels.

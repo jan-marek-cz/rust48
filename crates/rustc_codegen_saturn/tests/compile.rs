@@ -26,7 +26,8 @@ mod milestone1;
 
 const PANIC: &str = "__ferrosat_panic";
 /// Stops the simulator with an illegal instruction (0E8x).
-const RUNTIME: &str = ".global __ferrosat_panic\n GOVLNG #FFFF0";
+const RUNTIME: &str = ".global __ferrosat_panic\n GOVLNG #FFFF0\n\
+                       .global __ferrosat_panic_in_core\n GOVLNG #FFFF0";
 
 /// Directories with `core` and the other libraries, compiled by this backend.
 static LIBS: LazyLock<PathBuf> = LazyLock::new(|| build_libs("debug", "0"));
@@ -528,7 +529,11 @@ fn run_interactive(
     let object = hp48::object(&file).unwrap();
     let run = hp48::run_with_keys(&object, 0x81001, 100_000_000, events, look).unwrap();
     println!("{name}: {} bytes, {} cycles", file.len(), run.cycles);
-    assert!(run.return_levels <= hp48::MAX_RETURN_LEVELS);
+    assert!(
+        run.return_levels <= hp48::MAX_RETURN_LEVELS,
+        "{name}: {}",
+        run.return_levels
+    );
     run
 }
 
@@ -564,6 +569,21 @@ fn programs_for_the_calculator() {
                 assert!(text.ends_with("program.rs:28:5:\nnumber 42"), "{text}");
                 let checked = "before\npanicked: overflow, bad index or similar";
                 assert_eq!(case("overflow", ""), output(checked));
+                // `core` blames the caller for this one, and itself for the other.
+                let hp48::Outcome::Output(text) = case("unwrap", "") else {
+                    panic!("no output");
+                };
+                assert!(text.contains("program.rs:54:"), "{text}");
+                assert!(text.ends_with("on a `None` value"), "{text}");
+                let hp48::Outcome::Output(text) = case("step", "") else {
+                    panic!("no output");
+                };
+                if kind == "optimised" {
+                    assert_eq!(text, "panicked in core");
+                } else {
+                    let place = "panicked at core/src/iter/adapters/step_by.rs:";
+                    assert!(text.starts_with(place), "{text}");
+                }
                 assert_eq!(case("long", "-Clink-arg=--output=10"), output("0123456789"));
                 let too_much = "-Clink-arg=--stack=200000";
                 assert_eq!(case("nothing", too_much), hp48::Outcome::NoMemory);
@@ -583,7 +603,11 @@ fn programs_for_the_calculator() {
                 let text = "Before the bad index\npanicked: overflow, bad index or similar";
                 assert_eq!(check("index", &[]), output(text));
                 let text = check("message", &[]);
-                assert!(format!("{text:?}").contains("the answer is 42"), "{text:?}");
+                let text = format!("{text:?}");
+                assert!(text.contains("the answer is 42"), "{text}");
+                // Without the directories above the crate's.
+                let place = "panicked at checks/src/bin/message.rs:11:5";
+                assert!(text.contains(place), "{text}");
                 let stack = "-Clink-arg=--stack=130000";
                 assert_eq!(check("nomem", &[stack]), hp48::Outcome::NoMemory);
             });

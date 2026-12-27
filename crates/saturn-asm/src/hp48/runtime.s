@@ -20,6 +20,15 @@
  D1=A
  .jump __hp48_panicked
 *
+* The same for panics inside `core`.
+.global __ferrosat_panic_in_core
+ P= 0
+ AD1EX
+ LC(5) #FFFF8
+ A=A&C A
+ D1=A
+ .jump __hp48_panicked_in_core
+*
 * `hp48-rt` has the same as a Rust struct. The loader sets the first three, and
 * `hp48.rs` the capacity.
 .global __hp48_state

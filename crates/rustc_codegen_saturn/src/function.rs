@@ -29,7 +29,7 @@ use rustc_middle::mir::{
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::layout::{LayoutCx, TyAndLayout};
 use rustc_middle::ty::{self, Instance, InstanceKind, ShimKind, Ty, TyCtxt};
-use rustc_span::Spanned;
+use rustc_span::{RemapPathScopeComponents, Span, Spanned, Symbol};
 
 use crate::data::{Address, Data};
 use crate::emit::{Emitter, Reg, State, VIRTUAL, home, opposite};
@@ -38,6 +38,8 @@ use crate::place::{Base, Slot};
 
 /// Defined by the runtime. Never returns.
 pub const PANIC: &str = "__ferrosat_panic";
+/// The same for a panic inside `core`, instead of its message.
+pub const PANIC_IN_CORE: &str = "__ferrosat_panic_in_core";
 
 /// Frame slots start on this boundary, in bytes.
 const SLOT_ALIGN: u64 = 4;
@@ -193,10 +195,14 @@ pub fn lower<'tcx>(
     }
     fx.weights = weights(body, &blocks);
     let ends = || blocks.iter().map(|b| &body.basic_blocks[b].terminator.kind);
+    // A call that does not return is only a jump.
     let calls = ends().any(|end| {
         matches!(
             end,
-            TerminatorKind::Call { .. } | TerminatorKind::Drop { .. }
+            TerminatorKind::Call {
+                target: Some(_),
+                ..
+            } | TerminatorKind::Drop { .. }
         )
     });
     let returns = ends().any(|end| matches!(end, TerminatorKind::Return));
@@ -1044,7 +1050,15 @@ impl<'tcx> Lowering<'_, 'tcx> {
         let found = self
             .body
             .caller_location_span(source, argument, tcx, |span| {
-                Found::Constant(tcx.span_as_caller_location(span))
+                let start = tcx.sess.source_map().lookup_char_pos(topmost(span).lo());
+                let file = start
+                    .file
+                    .name
+                    .display(RemapPathScopeComponents::MACRO)
+                    .to_string_lossy();
+                let file = Symbol::intern(short_path(&file));
+                let (line, column) = (start.line as u32, start.col_display as u32 + 1);
+                Found::Constant(tcx.const_caller_location(file, line, column))
             });
         let ty = tcx.caller_location_ty();
         match found {
@@ -2014,8 +2028,11 @@ impl<'tcx> Lowering<'_, 'tcx> {
         func: &Operand<'tcx>,
         args: &[Spanned<Operand<'tcx>>],
         dest: Place<'tcx>,
+        returns: bool,
         source: SourceInfo,
     ) -> Result<()> {
+        // The return stack is small, so leave nothing there if nobody returns.
+        let jump = if returns { ".call" } else { ".jump" };
         let ty = self.operand_ty(func);
         let sig = ty.fn_sig(self.tcx);
         if sig.c_variadic() {
@@ -2119,7 +2136,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
         } else if let Some(callee) = callee {
             self.out.seek(return_slot, None);
             self.out
-                .op(format_args!(".call {}", self.tcx.symbol_name(callee).name));
+                .op(format_args!("{jump} {}", self.tcx.symbol_name(callee).name));
         } else {
             self.load(Reg::C, func)?;
             self.out.seek(return_slot, None);
@@ -2245,6 +2262,10 @@ impl<'tcx> Lowering<'_, 'tcx> {
             TerminatorKind::Goto { target, .. } => self.goto(*target),
             TerminatorKind::Return => self.out.leave(self.return_slot, self.save),
             TerminatorKind::Unreachable => self.panic(),
+            // The optimizer uses this for panics inside `core`.
+            TerminatorKind::UnwindTerminate(_) => {
+                self.out.op(format_args!(".jump {PANIC_IN_CORE}"));
+            }
             TerminatorKind::SwitchInt { discr, .. } => {
                 let (arms, otherwise) = self.arms(data);
                 if !arms.is_empty() {
@@ -2277,7 +2298,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 target,
                 ..
             } => {
-                self.call(func, args, *destination, end.source_info)?;
+                self.call(func, args, *destination, target.is_some(), end.source_info)?;
                 if let Some(target) = target {
                     self.goto(*target);
                 }
@@ -2370,4 +2391,22 @@ fn checked_signed(out: &mut Emitter, op: char, int: Int, panics: bool) {
     if !panics {
         out.op("C=0 W");
     }
+}
+
+/// Where a macro was used, for code that comes from one.
+pub fn topmost(span: Span) -> Span {
+    span.ctxt().outer_expn().expansion_cause().unwrap_or(span)
+}
+
+/// Drops the directories above a crate's from an absolute path: the names of
+/// source files are part of the program, and `core`'s are over 100 bytes long.
+fn short_path(path: &str) -> &str {
+    if !path.starts_with('/') {
+        return path;
+    }
+    let Some(source) = path.rfind("/src/") else {
+        return path;
+    };
+    let start = path[..source].rfind('/').map_or(0, |slash| slash + 1);
+    &path[start..]
 }

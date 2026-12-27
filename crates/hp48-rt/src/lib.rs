@@ -112,3 +112,11 @@ extern "C" fn __hp48_panicked() -> ! {
     Output.write_bytes(b"panicked: overflow, bad index or similar");
     exit()
 }
+
+/// Panics inside `core` end here. Those that blame the caller, like `unwrap`, do
+/// not: they still have a message and a location.
+#[unsafe(no_mangle)]
+extern "C" fn __hp48_panicked_in_core() -> ! {
+    Output.write_bytes(b"panicked in core");
+    exit()
+}

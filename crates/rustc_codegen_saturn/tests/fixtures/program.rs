@@ -46,3 +46,17 @@ fn main() {
     hp48_rt::Output.write_bytes(b"789abc");
     hp48_rt::Output.write_bytes(b"def");
 }
+
+#[cfg(case = "unwrap")]
+#[unsafe(no_mangle)]
+fn main() {
+    // The test knows this line.
+    black_box(None::<u32>).unwrap();
+}
+
+#[cfg(case = "step")]
+#[unsafe(no_mangle)]
+fn main() {
+    let mut steps = (0..3u32).step_by(black_box(0));
+    print!("{:?}", steps.next());
+}

@@ -19,7 +19,7 @@ use rustc_middle::mir::{
     AggregateKind, BasicBlock, BasicBlockData, BinOp, Body, CastKind, Const, ConstOperand, Local,
     LocalDecl, Location, Operand, Place, PlaceElem, RETURN_PLACE, RawPtrKind, Rvalue, START_BLOCK,
     SourceInfo, SourceScope, SourceScopeData, Statement, StatementKind, Terminator, TerminatorKind,
-    UnOp, UnwindAction, WithRetag,
+    UnOp, UnwindAction, UnwindTerminateReason, WithRetag,
 };
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::layout::TyAndLayout;
@@ -28,6 +28,9 @@ use rustc_mir_dataflow::Analysis;
 use rustc_mir_dataflow::impls::{MaybeLiveLocals, always_storage_live_locals, borrowed_locals};
 use rustc_session::config::OptLevel;
 use rustc_span::Spanned;
+use rustc_span::def_id::DefId;
+
+use crate::function::topmost;
 
 /// Functions up to this cost are inlined. See `cost`.
 const SMALL: usize = 12;
@@ -87,6 +90,8 @@ impl<'tcx> Optimizer<'tcx> {
                 self.prepare(&mut body, instance);
                 clean_up(self.tcx, &mut body);
                 self.inline(&mut body);
+                // Now more functions have a known caller.
+                self.shorten_panics(&mut body, instance);
                 clean_up(self.tcx, &mut body);
                 &*self.tcx.arena.alloc(body)
             }
@@ -117,6 +122,7 @@ impl<'tcx> Optimizer<'tcx> {
                 data.terminator.kind = TerminatorKind::goto(only);
             }
         }
+        self.shorten_panics(body, instance);
         simplify_blocks(body);
         for data in body.basic_blocks.as_mut().iter_mut() {
             if let TerminatorKind::Call {
@@ -140,6 +146,41 @@ impl<'tcx> Optimizer<'tcx> {
         }
     }
 
+    /// Drops the messages of panics whose location is inside `core`. They say more
+    /// about `core` than about the program, and take a lot of space.
+    fn shorten_panics(&self, body: &mut Body<'tcx>, instance: Instance<'tcx>) {
+        let tcx = self.tcx;
+        let is_core = |krate| tcx.crate_name(krate).as_str() == "core";
+        let caller = instance.def.requires_caller_location(tcx).then_some(false);
+        let is_ours = |data: &BasicBlockData<'tcx>| {
+            let TerminatorKind::Call { func, target, .. } = &data.terminator.kind else {
+                return false;
+            };
+            let ty::FnDef(def_id, _) = func.ty(&body.local_decls, tcx).kind() else {
+                return false;
+            };
+            // Others that do not return may do so because of what the program
+            // passes to them. Only a function that is declared like this panics.
+            let output = tcx.fn_sig(def_id).skip_binder().output().skip_binder();
+            is_core(def_id.krate)
+                && (output.is_never() || target.is_none() && is_precondition_check(tcx, def_id))
+                && tcx.intrinsic(def_id).is_none()
+                && !tcx.is_foreign_item(def_id)
+                && body.caller_location_span(data.terminator.source_info, caller, tcx, |span| {
+                    let file = tcx.sess.source_map().lookup_source_file(topmost(span).lo());
+                    is_core(file.cnum)
+                })
+        };
+        let blocks = body.basic_blocks.iter_enumerated();
+        let found: Vec<_> = blocks
+            .filter(|(_, data)| is_ours(data))
+            .map(|(block, _)| block)
+            .collect();
+        for block in found {
+            body.basic_blocks.as_mut()[block].terminator.kind = panic_in_core();
+        }
+    }
+
     /// Replaces calls of small functions by their code.
     fn inline(&mut self, body: &mut Body<'tcx>) {
         // The code of the callees comes behind this, and is done already.
@@ -159,14 +200,18 @@ impl<'tcx> Optimizer<'tcx> {
             let code = self.body(callee);
             if !reaching_return(code).contains(START_BLOCK) {
                 // Nothing after the call matters, and the call not much.
+                let first = &code.basic_blocks[START_BLOCK];
+                let only_panics = first.statements.is_empty() && is_panic_in_core(first);
                 let end = &mut body.basic_blocks.as_mut()[block].terminator.kind;
-                if let TerminatorKind::Call { target, .. } = end {
+                if only_panics {
+                    *end = panic_in_core();
+                } else if let TerminatorKind::Call { target, .. } = end {
                     *target = None;
                 }
                 continue;
             }
             let mut code = code.clone();
-            if is_precondition_check(self.tcx, callee) {
+            if is_precondition_check(self.tcx, callee.def_id()) {
                 self.panic_elsewhere(&mut code, callee);
             }
             let mut added = cost(&code);
@@ -250,6 +295,10 @@ impl<'tcx> Optimizer<'tcx> {
     /// only panic or return. Only the check is worth inlining: if it fails, call
     /// the function after all.
     fn panic_elsewhere(&self, body: &mut Body<'tcx>, callee: Instance<'tcx>) {
+        if body.basic_blocks.iter().any(is_panic_in_core) {
+            // This is short already.
+            return;
+        }
         let returns = reaching_return(body);
         let defs = Defs::new(body);
         if !body.args_iter().all(|arg| defs.is_single(arg)) || !returns.contains(START_BLOCK) {
@@ -286,8 +335,18 @@ impl<'tcx> Optimizer<'tcx> {
     }
 }
 
-fn is_precondition_check(tcx: TyCtxt<'_>, instance: Instance<'_>) -> bool {
-    let name = tcx.opt_item_name(instance.def_id());
+/// What the optimizer makes of panics inside `core`. rustc only uses this for
+/// panics in functions that must not unwind, and here none does.
+fn panic_in_core<'tcx>() -> TerminatorKind<'tcx> {
+    TerminatorKind::UnwindTerminate(UnwindTerminateReason::Abi)
+}
+
+fn is_panic_in_core(data: &BasicBlockData<'_>) -> bool {
+    matches!(data.terminator.kind, TerminatorKind::UnwindTerminate(_))
+}
+
+fn is_precondition_check(tcx: TyCtxt<'_>, function: DefId) -> bool {
+    let name = tcx.opt_item_name(function);
     name.is_some_and(|name| name.as_str() == "precondition_check")
 }
 

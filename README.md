@@ -38,7 +38,9 @@ it in the simulator first:
 The examples are set up for small programs, with overflow checks and panic messages:
 see `[profile.dev]` in `Cargo.toml` and `build-std-features` in `.cargo/config.toml`.
 Copy both for a program of your own. `cargo build --release` leaves out the overflow
-checks, which makes little difference.
+checks, which makes little difference. A program that prints only "panicked in core"
+passed something to Rust's library that it cannot handle: build it with
+`opt-level = 1` in `[profile.dev]` to see the whole message.
 
 Cargo does not notice when the backend changes: run `cargo clean` in
 `examples/hello` after that.
