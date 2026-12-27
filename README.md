@@ -89,6 +89,9 @@ press, counted from the top left. It prints the display at the end:
 cargo run -- 18 17 45
 ```
 
+`examples/snake` is a game. The arrow keys steer, ENTER starts and pauses, and ON ends it
+and leaves the best score on the stack. It becomes faster with every piece of food.
+
 ## License
 
 MIT or Apache-2.0, at your option.

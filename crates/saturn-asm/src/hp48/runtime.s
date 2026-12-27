@@ -55,14 +55,24 @@
 * ROM addresses, see `hp48.rs`. ROM has pointers to its variables there, because
 * these are elsewhere on an HP 48S.
 *
-* fn __hp48_show(pixels: *const u8) -> u32
-* Copies 64 rows of 17 bytes to the text display. Returns 0 if that has not the
-* size it should have.
+* fn __hp48_show(pixels: *const u8, skip: u32, count: u32) -> u32
+* Copies `count` nibbles to the text display, starting `skip` nibbles after the start of
+* both. Returns 0 if the display has not the size it should have.
 .global __hp48_show
  D1=D1- 8
  C=DAT1 A
  C=C+C A
- D0=C
+ B=C A
+ D1=D1- 8
+ C=DAT1 A
+ R1=C
+ A=C A
+ A=A+B A
+ D0=A
+ D1=D1- 8
+ C=DAT1 A
+ B=C A
+ D1=D1+ 16
  D1=D1+ 16
  C=0 W
  DAT1=C 8
@@ -78,22 +88,80 @@
  A=DAT1 A
  LC(5) #40
  ?A<C A
- GOYES shown
+ GOYES wrong
  D1=D1+ 5
  A=DAT1 A
  LC(5) #83
  ?A#C A
- GOYES shown
+ GOYES wrong
  D1=D1+ 5
- LC(5) #87
- B=C A
-row:
+ CD1EX
+ A=R1
+ C=C+A A
+ D1=C
+ GOTO copy
+wrong:
+ C=R0
+ D1=C
+ D1=D1- 8
+ RTN
+copy:
+* Words, and in ST how many of them are left after groups of four.
+ C=0 W
+ C=B A
+ CSR A
+ ST=C
+ CSRB
+ CSRB
+ D=C A
+ GOTO words
+four:
  A=DAT0 W
  DAT1=A W
  D0=D0+ 16
  D1=D1+ 16
- B=B-1 A
- GONC row
+ A=DAT0 W
+ DAT1=A W
+ D0=D0+ 16
+ D1=D1+ 16
+ A=DAT0 W
+ DAT1=A W
+ D0=D0+ 16
+ D1=D1+ 16
+ A=DAT0 W
+ DAT1=A W
+ D0=D0+ 16
+ D1=D1+ 16
+words:
+ D=D-1 A
+ GONC four
+ ?ST=0 1
+ GOYES word
+ A=DAT0 W
+ DAT1=A W
+ D0=D0+ 16
+ D1=D1+ 16
+ A=DAT0 W
+ DAT1=A W
+ D0=D0+ 16
+ D1=D1+ 16
+word:
+ ?ST=0 0
+ GOYES nibbles
+ A=DAT0 W
+ DAT1=A W
+ D0=D0+ 16
+ D1=D1+ 16
+nibbles:
+ C=B A
+ ?C=0 P
+ GOYES copied
+ C=C-1 P
+ P=C 0
+ A=DAT0 WP
+ DAT1=A WP
+ P= 0
+copied:
  C=R0
  D1=C
  C=0 A
@@ -101,10 +169,122 @@ row:
  DAT1=C A
  D1=D1- 8
  RTN
-shown:
- C=R0
- D1=C
+*
+* fn __hp48_clear(pixels: *mut u8)
+* Clears 64 rows of 17 bytes: 136 words, 4 at a time.
+.global __hp48_clear
  D1=D1- 8
+ C=DAT1 A
+ D1=D1+ 8
+ C=C+C A
+ D0=C
+ LC(2) #21
+ B=C B
+ C=0 W
+clear:
+ DAT0=C W
+ D0=D0+ 16
+ DAT0=C W
+ D0=D0+ 16
+ DAT0=C W
+ D0=D0+ 16
+ DAT0=C W
+ D0=D0+ 16
+ B=B-1 B
+ GONC clear
+ RTN
+*
+* fn __hp48_fill(at: *mut u8, rows: u32, first: u32, last: u32, how: u32)
+* Changes the bits from `first` to `last`, which are less than 64, in the 8 bytes at
+* `at`, and also in the rows below, which are 17 bytes long. There is at least one.
+* This clears the bits if `how` is 0, sets them if it is 1, and flips them if it is 2.
+.global __hp48_fill
+ D1=D1- 8
+ C=DAT1 A
+ C=C+C A
+ D0=C
+ D1=D1- 8
+ C=DAT1 A
+ C=C-1 A
+ D=C A
+* All bits from one to another are twice the highest minus the lowest.
+ D1=D1- 8
+ C=DAT1 A
+ GOSUB bit
+ B=A W
+ D1=D1- 8
+ C=DAT1 A
+ GOSUB bit
+ A=A+A W
+ A=A-B W
+ D1=D1- 8
+ C=DAT1 A
+ D1=D1+ 16
+ D1=D1+ 16
+ D1=D1+ 8
+ ?C=0 A
+ GOYES light
+ C=C-1 A
+ ?C=0 A
+ GOYES dark
+ C=A W
+* There is no instruction for it, but A ^ C is (A | C) - (A & C).
+flip:
+ A=DAT0 W
+ B=A W
+ B=B&C W
+ A=A!C W
+ A=A-B W
+ DAT0=A W
+ D0=D0+ 16
+ D0=D0+ 16
+ D0=D0+ 2
+ D=D-1 A
+ GONC flip
+ RTN
+dark:
+ C=A W
+set:
+ A=DAT0 W
+ A=A!C W
+ DAT0=A W
+ D0=D0+ 16
+ D0=D0+ 16
+ D0=D0+ 2
+ D=D-1 A
+ GONC set
+ RTN
+light:
+ C=A W
+ C=-C-1 W
+unset:
+ A=DAT0 W
+ A=A&C W
+ DAT0=A W
+ D0=D0+ 16
+ D0=D0+ 16
+ D0=D0+ 2
+ D=D-1 A
+ GONC unset
+ RTN
+* A = 1 << C
+bit:
+ ST=C
+ C=C+C B
+ C=C+C B
+ P=C 1
+ A=0 W
+ A=A+1 P
+ ?ST=0 0
+ GOYES bit2
+ A=A+A P
+bit2:
+ ?ST=0 1
+ GOYES bit4
+ A=A+A P
+ A=A+A P
+bit4:
+ P= 0
  RTN
 *
 * fn __hp48_key() -> u32
@@ -307,77 +487,186 @@ sooner:
  D1=D1- 8
  RTN
 *
-* fn __hp48_blend(at: *mut u8, rows: *const u8, count: u32, mask: u32, shift: u32)
-* Changes two bytes in each of `count` rows of a picture, but at least in one. The
-* rows are 17 bytes long and `at` is in the first one. Every byte in `rows` is
-* shifted by 0 to 7 bits. The mask says which of its bits count, or if it is 0,
-* that is the ones that are set.
-.global __hp48_blend
+* fn __hp48_draw(at: *mut u8, rows: *const u8, count: u32, shift: u32)
+* Sets bits in `count` rows of a picture, but at least in one. The rows are 17 bytes
+* long, `at` is in the first one, and in each, this changes two bytes. Every byte in
+* `rows` is shifted by 0 to 7 bits.
+.global __hp48_draw
+ CD1EX
+ R0=C
+ D1=C
+ D1=D1- 8
+ C=DAT1 A
+ C=C+C A
+ D0=C
+ D1=D1- 16
+ C=DAT1 A
+ C=C-1 A
+ D=C A
+ D1=D1- 8
+ C=DAT1 A
+ ST=C
+ D1=D1+ 16
+ C=DAT1 A
+ C=C+C A
+ D1=C
+draw:
+ A=0 A
+ A=DAT1 B
+ D1=D1+ 2
+ ?ST=0 0
+ GOYES draw2
+ A=A+A A
+draw2:
+ ?ST=0 1
+ GOYES draw4
+ A=A+A A
+ A=A+A A
+draw4:
+ ?ST=0 2
+ GOYES drawn
+ ASL A
+drawn:
+ C=DAT0 4
+ C=C!A A
+ DAT0=C 4
+ D0=D0+ 16
+ D0=D0+ 16
+ D0=D0+ 2
+ D=D-1 A
+ GONC draw
+ C=R0
+ D1=C
+ RTN
+*
+* fn __hp48_text(at: *mut u8, shift: u32, font: *const u16, text: *const u8, count: u32) -> u32
+* Draws up to `count` characters, at least one, next to each other, but stops at one
+* that is not from #20 to #7F. Returns how many it drew. A character has 6 rows of 4
+* pixels, of which the last row and column are light. The font has 3 bits for each other
+* row, the lowest for the leftmost pixel of the first one. The rows of the picture are
+* 17 bytes long, and the first pixel is `shift` bits after the lowest one at `at`.
+.global __hp48_text
  CD1EX
  R0=C
  D1=C
  D1=D1- 8
  A=DAT1 A
  A=A+A A
- D0=A
- D1=D1- 16
- C=DAT1 A
- R1=C
- D1=D1- 8
- C=DAT1 A
- D=C A
  D1=D1- 8
  C=DAT1 A
  ST=C
- C=R0
- D1=C
+ ?ST=0 2
+ GOYES left
+ A=A+1 A
+left:
+ R1=A
+ D1=D1- 8
+ C=DAT1 A
+ C=C+C A
+ RSTK=C
  D1=D1- 16
+ C=0 W
+ C=DAT1 A
+ C=C-1 A
+* The parts of D: the lowest two nibbles are the bits to keep in every row, then after
+* another one the number of characters, and the highest is the number of rows.
+ CSL W
+ CSL W
+ CSL W
+ LC(2) #0F
+ ?ST=0 0
+ GOYES keep2
+ C=C+C B
+keep2:
+ ?ST=0 1
+ GOYES keep4
+ C=C+C B
+ C=C+C B
+keep4:
+ C=-C-1 B
+ D=C W
+ D1=D1+ 8
  C=DAT1 A
  C=C+C A
  D1=C
-blend:
+ GOTO character
+stop:
+ C=RSTK
+ CD1EX
+ A=C A
+ C=R0
+ D1=C
+ D1=D1- 16
+ D1=D1- 16
+ C=DAT1 A
+ C=C+C A
+ A=A-C A
+ C=0 W
+ C=A A
+ CSRB
+ D1=D1+ 16
+ D1=D1+ 16
+ D1=D1+ 8
+ DAT1=C 8
+ D1=D1- 8
+ RTN
+character:
  A=0 A
  A=DAT1 B
- D1=D1+ 2
- C=D A
- ?C#0 B
- GOYES masked
- C=A A
-masked:
- ?ST=0 0
- GOYES shift2
- A=A+A A
- C=C+C A
-shift2:
- ?ST=0 1
- GOYES shift4
+ LC(2) #7F
+ ?A>C B
+ GOYES stop
+ LC(2) #20
+ ?A<C B
+ GOYES stop
+ A=A-C B
  A=A+A A
  A=A+A A
- C=C+C A
- C=C+C A
-shift4:
- ?ST=0 2
- GOYES shifted
- ASL A
- CSL A
-shifted:
- B=A A
- C=-C-1 A
+ C=RSTK
+ RSTK=C
+ C=C+A A
+ D0=C
+ A=0 W
  A=DAT0 4
- A=A&C A
- A=A!B A
- DAT0=A 4
+ C=R1
+ D0=C
+ C=C+1 A
+ R1=C
+ D1=D1+ 2
+ P= 15
+ LC(1) #5
+ P= 0
+ D=C S
+line:
+ LC(2) #07
+ C=C&A B
+ ?ST=0 0
+ GOYES line2
+ C=C+C B
+line2:
+ ?ST=0 1
+ GOYES line4
+ C=C+C B
+ C=C+C B
+line4:
+ B=C B
+ C=DAT0 B
+ C=C&D B
+ C=C!B B
+ DAT0=C B
  D0=D0+ 16
  D0=D0+ 16
  D0=D0+ 2
- C=R1
- C=C-1 A
- R1=C
- ?C#0 A
- GOYES blend
- C=R0
- D1=C
- RTN
+ ASRB
+ ASRB
+ ASRB
+ D=D-1 S
+ GONC line
+ D=D-1 M
+ GOC all
+ GOTO character
+all:
+ GOTO stop
 *
 * fn __hp48_ticks() -> u64
 * The system's clock, 13 nibbles. The ROM routine needs four levels of the return

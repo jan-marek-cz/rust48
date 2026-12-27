@@ -14,6 +14,12 @@
     screen.invert(b(0), 20, 131, 10);
     screen.invert(5, b(25), 70, 10);
     screen.invert(b(125), 58, 9, 9);
+    // From and to different bits of the 8 bytes that change together.
+    for i in 0..12 {
+        screen.invert(b(11 * i), 11 + i, 7 * i + 1, 3);
+        screen.fill(b(63 - i), 30 + i, 1 + i, 1, i % 2 == 0);
+        screen.fill(b(64 + i), 30 + i, 64 - i, 1, i % 2 == 0);
+    }
     for (x, y) in [(0, 0), (130, 63), (130, 0), (0, 63), (-1, 5), (131, 5), (5, -1), (5, 64)] {
         screen.set(b(x), b(y), true);
     }

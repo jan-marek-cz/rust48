@@ -18,8 +18,11 @@ pub const CHAR_HEIGHT: i32 = 6;
 
 // See `runtime.s`.
 unsafe extern "C" {
-    fn __hp48_show(pixels: *const u8) -> u32;
-    fn __hp48_blend(at: *mut u8, rows: *const u8, count: u32, mask: u32, shift: u32);
+    fn __hp48_show(pixels: *const u8, skip: u32, count: u32) -> u32;
+    fn __hp48_clear(pixels: *mut u8);
+    fn __hp48_fill(at: *mut u8, rows: u32, first: u32, last: u32, how: u32);
+    fn __hp48_draw(at: *mut u8, rows: *const u8, count: u32, shift: u32);
+    fn __hp48_text(at: *mut u8, shift: u32, font: *const u16, text: *const u8, count: u32) -> u32;
 }
 
 /// A picture that fills the display. (0, 0) is the pixel at the top left. What is
@@ -36,13 +39,35 @@ impl Screen {
     }
 
     pub fn clear(&mut self) {
-        self.pixels.fill(0);
+        // SAFETY: it writes as many bytes as there are.
+        unsafe { __hp48_clear(self.pixels.as_mut_ptr()) }
     }
 
     /// Copies the picture to the display.
     pub fn show(&self) {
-        // SAFETY: it reads as many bytes as there are.
-        let done = unsafe { __hp48_show(self.pixels.as_ptr()) };
+        // SAFETY: these are all rows.
+        unsafe { self.copy(0, 2 * SIZE as u32) }
+    }
+
+    /// Copies only some rows of the picture, from `y` on. The fewer, the faster.
+    pub fn show_rows(&self, y: i32, height: i32) {
+        let bottom = (y + height).min(HEIGHT);
+        let y = y.max(0);
+        if y < bottom {
+            let count = index(0, bottom - y) as u32;
+            // SAFETY: these rows are there.
+            unsafe { self.copy((index(0, y) as u32) << 1, count << 1) }
+        }
+    }
+
+    /// Copies `count` nibbles after the first `skip` ones.
+    ///
+    /// # Safety
+    ///
+    /// The picture must have as many.
+    unsafe fn copy(&self, skip: u32, count: u32) {
+        // SAFETY: see above.
+        let done = unsafe { __hp48_show(self.pixels.as_ptr(), skip, count) };
         assert!(done != 0, "the display has not the expected size");
     }
 
@@ -61,50 +86,45 @@ impl Screen {
 
     /// Makes a rectangle dark or light.
     pub fn fill(&mut self, x: i32, y: i32, width: i32, height: i32, dark: bool) {
-        self.change(x, y, width, height, 0xFF, if dark { 0xFF } else { 0 });
+        self.change(x, y, width, height, dark.into());
     }
 
     /// Swaps dark and light in a rectangle.
     pub fn invert(&mut self, x: i32, y: i32, width: i32, height: i32) {
-        self.change(x, y, width, height, 0, 0xFF);
+        self.change(x, y, width, height, 2);
     }
 
-    /// First clears the bits in `clear`, then flips the ones in `flip`.
-    fn change(&mut self, x: i32, y: i32, width: i32, height: i32, clear: u8, flip: u8) {
+    /// Makes a rectangle light, dark, or the opposite, if `how` is 0, 1 or 2.
+    fn change(&mut self, x: i32, y: i32, width: i32, height: i32, how: u32) {
         let right = (x + width).min(WIDTH);
         let bottom = (y + height).min(HEIGHT);
         let (x, y) = (x.max(0), y.max(0));
         if x >= right || y >= bottom {
             return;
         }
-        let first = index(x, y);
-        let last = index(right - 1, y);
-        let start = 0xFF << (x as u32 & 7);
-        let end = 0xFF >> (7 - ((right - 1) as u32 & 7));
-        let mut left = bottom - y;
-        let mut row = 0;
-        // Iterators would be calls here, and much slower.
-        while left > 0 {
-            let mut at = row + first;
-            let mut mask: u8 = start;
-            while at < row + last {
-                let byte = &mut self.pixels[at];
-                *byte = *byte & !(mask & clear) ^ (mask & flip);
-                mask = 0xFF;
-                at += 1;
+        let rows = (bottom - y) as u32;
+        let first_row = index(0, y);
+        let (mut x, right) = (x as u32, right as u32);
+        // Up to 8 bytes at a time. The last ones have to end with the row.
+        while x < right {
+            let byte = (x >> 3).min(STRIDE as u32 - 8);
+            let start = byte << 3;
+            let end = right.min(start.wrapping_add(64));
+            let first = x.wrapping_sub(start);
+            let last = end.wrapping_sub(start).wrapping_sub(1);
+            // SAFETY: the 8 bytes from there on are in the row, and so are the bits. All
+            // rows are in the picture.
+            unsafe {
+                let at = self.pixels.as_mut_ptr().add(first_row).add(byte as usize);
+                __hp48_fill(at, rows, first, last, how);
             }
-            mask &= end;
-            let byte = &mut self.pixels[at];
-            *byte = *byte & !(mask & clear) ^ (mask & flip);
-            row += STRIDE;
-            left -= 1;
+            x = end;
         }
     }
 
-    /// Replaces a part of the picture that is up to 8 pixels wide. In every byte of
-    /// `rows` the lowest bit is the leftmost pixel. Only the pixels in `mask`
-    /// change, or if that is 0, the ones that are set in `rows`.
-    fn blend(&mut self, x: i32, y: i32, mask: u8, rows: &[u8]) {
+    /// Draws a picture that is 8 pixels wide, and has a byte for every row. The
+    /// lowest bit is the leftmost pixel. Pixels that are 0 stay as they are.
+    pub fn draw(&mut self, x: i32, y: i32, rows: &[u8]) {
         if x >= 0 && x <= WIDTH - 8 {
             let skip = if y < 0 { y.unsigned_abs() as usize } else { 0 };
             let y = y.max(0);
@@ -116,30 +136,17 @@ impl Screen {
             // are inside, and so is the byte to the right of the first one.
             unsafe {
                 let at = self.pixels.as_mut_ptr().add(index(x, y));
-                let rows = rows.as_ptr().add(skip);
-                __hp48_blend(at, rows, count, mask.into(), x as u32 & 7);
+                __hp48_draw(at, rows.as_ptr().add(skip), count, x as u32 & 7);
             }
             return;
         }
-        let mut row = 0;
-        while row < rows.len() {
-            let bits = rows[row];
-            let mask = if mask == 0 { bits } else { mask };
-            let mut i = 0;
-            while i < 8 {
-                if mask >> i & 1 == 1 {
-                    self.set(x + i, y + row as i32, bits >> i & 1 == 1);
+        for (row, bits) in rows.iter().enumerate() {
+            for i in 0..8 {
+                if bits >> i & 1 == 1 {
+                    self.set(x + i, y + row as i32, true);
                 }
-                i += 1;
             }
-            row += 1;
         }
-    }
-
-    /// Draws a picture that is 8 pixels wide, and has a byte for every row. The
-    /// lowest bit is the leftmost pixel. Pixels that are 0 stay as they are.
-    pub fn draw(&mut self, x: i32, y: i32, rows: &[u8]) {
-        self.blend(x, y, 0, rows);
     }
 
     /// Where to write text, for `write!`. (x, y) is the top left of the first
@@ -153,11 +160,41 @@ impl Screen {
         }
     }
 
-    /// Draws a character, including its background.
-    fn character(&mut self, x: i32, y: i32, c: char) {
-        let index = (c as usize).wrapping_sub(' ' as usize);
-        // The last one is for characters that are not in ASCII.
-        self.blend(x, y, 0xF, &GLYPHS[index.min(FONT.len() - 1)]);
+    /// Draws characters next to each other, including their background. Returns how many
+    /// it drew: it stops before one that is not in ASCII, or not completely inside.
+    #[inline(never)]
+    fn text(&mut self, x: i32, y: i32, text: &[u8]) -> usize {
+        if x < 0 || x > WIDTH - CHAR_WIDTH || y < 0 || y > HEIGHT - CHAR_HEIGHT {
+            return 0;
+        }
+        // CHAR_WIDTH is 4.
+        let room = (WIDTH as u32).wrapping_sub(x as u32) >> 2;
+        let count = room.min(text.len() as u32);
+        if count == 0 {
+            return 0;
+        }
+        // SAFETY: there are as many characters, and all their pixels are inside. The font
+        // has one for each from #20 to #7F.
+        unsafe {
+            let at = self.pixels.as_mut_ptr().add(index(x, y));
+            __hp48_text(at, x as u32 & 7, GLYPHS.as_ptr(), text.as_ptr(), count) as usize
+        }
+    }
+
+    /// Draws one character anywhere, from #20 to #7F.
+    #[inline(never)]
+    fn character(&mut self, x: i32, y: i32, c: u8) {
+        if x <= -CHAR_WIDTH || x >= WIDTH || self.text(x, y, &[c]) == 1 {
+            return;
+        }
+        let mut bits = GLYPHS[usize::from(c - b' ')];
+        for y in y..y + CHAR_HEIGHT {
+            for column in 0..CHAR_WIDTH - 1 {
+                self.set(x + column, y, bits & 1 == 1);
+                bits >>= 1;
+            }
+            self.set(x + CHAR_WIDTH - 1, y, false);
+        }
     }
 }
 
@@ -171,8 +208,11 @@ fn inside(x: i32, y: i32) -> bool {
     x >= 0 && x < WIDTH && y >= 0 && y < HEIGHT
 }
 
+/// In bytes, for a pixel inside, or just below.
 fn index(x: i32, y: i32) -> usize {
-    y as usize * STRIDE + x as usize / 8
+    // Multiplication is slow.
+    let row = y as usize;
+    (row << 4).wrapping_add(row).wrapping_add(x as usize >> 3)
 }
 
 /// Writes text into a [`Screen`]. See [`Screen::at`].
@@ -185,11 +225,23 @@ pub struct Text<'a> {
 
 impl fmt::Write for Text<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        for c in text.chars() {
-            if c == '\n' {
+        let mut left = text.as_bytes();
+        while let [c, after @ ..] = left {
+            // Most of the text, and much faster than one after the other.
+            let done = self.screen.text(self.x, self.y, left);
+            if done > 0 {
+                self.x += (done as i32) << 2;
+                left = &left[done..];
+                continue;
+            }
+            left = after;
+            if *c == b'\n' {
                 self.x = self.left;
                 self.y += CHAR_HEIGHT;
-            } else {
+            } else if c & 0xC0 != 0x80 {
+                // All other bytes of a character that is not in ASCII are skipped. The
+                // font has a box for it in the last place.
+                let c = if (b' '..0x7F).contains(c) { *c } else { 0x7F };
                 self.screen.character(self.x, self.y, c);
                 self.x += CHAR_WIDTH;
             }
@@ -198,15 +250,14 @@ impl fmt::Write for Text<'_> {
     }
 }
 
-/// The font as `blend` needs it.
-static GLYPHS: [[u8; CHAR_HEIGHT as usize]; FONT.len()] = {
-    let mut glyphs = [[0; CHAR_HEIGHT as usize]; FONT.len()];
+/// The font as `__hp48_text` needs it.
+static GLYPHS: [u16; FONT.len()] = {
+    let mut glyphs = [0; FONT.len()];
     let mut i = 0;
     while i < 15 * FONT.len() {
-        let (glyph, row, column) = (i / 15, i / 3 % 5, i % 3);
-        if FONT[glyph] >> (14 - i % 15) & 1 == 1 {
-            glyphs[glyph][row] |= 1 << column;
-        }
+        let (glyph, bit) = (i / 15, i % 15);
+        // Both start with the first row and the leftmost pixel.
+        glyphs[glyph] |= (FONT[glyph] >> (14 - bit) & 1) << bit;
         i += 1;
     }
     glyphs

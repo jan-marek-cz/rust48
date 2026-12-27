@@ -178,6 +178,21 @@ calculator yet.
   pictures, and text in a 3 x 5 font of our own. Graphics need no hardware registers:
   RPL commands around the program prepare the display and let the system draw it
   again, also after an error.
+- Drawing works on many pixels at once: `fill` and `invert` change up to 8 bytes of a row
+  together, and text is drawn in runs of characters, for which one nibble is one
+  character wide. Only what is partly outside is drawn pixel by pixel. `show_rows` is for
+  programs that know which rows changed. In cycles of the simulator, of which a 48G has
+  about 4 million per second:
+
+  | What | Before | Now |
+  | --- | ---: | ---: |
+  | `fill` of the whole screen | 947,000 | 35,000 |
+  | `fill` of 40 x 10 pixels | 64,000 | 8,100 |
+  | 20 characters | 183,000 | 34,000 |
+  | 20 characters, most of them outside | 1,316,000 | 138,000 |
+  | `clear` | 47,000 | 7,300 |
+  | `draw` with 8 x 8 pixels | 8,400 | 5,600 |
+  | `show` | 14,900 | 14,100 |
 - `hp48_rt::keys`: the system's interrupt handler still handles the keyboard.
   `next` and `wait` take keys from its queue, `is_down` reads its table of keys, and
   ON is its counter for that key. So ON and C still stop a program that hangs.

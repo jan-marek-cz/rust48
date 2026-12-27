@@ -18,6 +18,31 @@ fn main() {
     screen.show();
 }
 
+/// Shows everything, and then only some rows of another picture.
+#[cfg(case = "rows")]
+#[unsafe(no_mangle)]
+fn main() {
+    let mut screen = Screen::new();
+    screen.show();
+    screen.fill(0, 0, 131, 64, true);
+    for (y, height) in [(-3, 5), (7, 1), (10, 2), (20, 3), (30, 4), (40, 0), (50, -1), (62, 9), (64, 1), (-9, 9)] {
+        screen.show_rows(b(y), b(height));
+    }
+}
+
+/// Every pixel is dark before it draws text everywhere.
+#[cfg(case = "edges")]
+#[unsafe(no_mangle)]
+fn main() {
+    let mut screen = Screen::new();
+    screen.fill(0, 0, 131, 64, true);
+    let text = b("Hi\u{e9}\u{20ac} \u{7}~\u{7f}");
+    for (x, y) in [(-6, 0), (100, -3), (101, 8), (102, 14), (103, 20), (104, 26), (3, 61), (50, 64), (140, 30), (0, 40), (1, 46), (2, 52), (60, 58), (-40, 34)] {
+        let _ = screen.at(b(x), b(y)).write_str(text);
+    }
+    screen.show();
+}
+
 /// The test compares the letters with `text` below.
 #[cfg(case = "text")]
 #[unsafe(no_mangle)]
