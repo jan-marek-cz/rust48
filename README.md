@@ -39,8 +39,40 @@ fn main() {
 
 ![A planet with a ring, and the text "Hello from Rust!"](docs/images/planet.png)
 
-That is all of [`examples/planet`](examples/planet/src/main.rs). There is also a 3D game,
-[`examples/hunt`](examples/hunt/src/main.rs):
+That is all of [`examples/planet`](examples/planet/src/main.rs).
+
+Programs can also work with the calculator's stack and its decimal numbers. This is
+[`average`](examples/stack/src/bin/average.rs):
+
+```rust
+//! Takes all numbers from the stack and leaves their average.
+#![no_std]
+#![no_main]
+
+use hp48_rt::Real;
+use hp48_rt::stack::{self, Object};
+
+#[unsafe(no_mangle)]
+fn main() {
+    let mut sum = Real::ZERO;
+    let mut count = 0;
+    while let Some(object) = stack::pop() {
+        let Object::Real(number) = object else {
+            panic!("not a number on level {}", count + 1);
+        };
+        sum += number;
+        count += 1;
+    }
+    if count == 0 {
+        panic!("no numbers");
+    }
+    stack::push(sum / Real::from(count));
+}
+```
+
+With `1`, `2.5`, `-3` and `10` on the stack, it leaves `2.625`.
+
+There is also a 3D game, [`examples/hunt`](examples/hunt/src/main.rs):
 
 ![A robot in a maze, seen from inside](docs/images/hunt.png)
 
