@@ -162,6 +162,61 @@ nokey:
  SHUTDN
  RTN
 *
+* fn __hp48_sleep_for(time: u32)
+* Like `__hp48_sleep`, but at most for this time, from 1 to 7, in 1/16 s. It can also
+* take up to 1/16 s less or more. Without interrupts in the meantime, the system cannot
+* change the timer or miss that a key was pressed: it finds out at the end.
+.global __hp48_sleep_for
+ D1=D1- 8
+ A=DAT1 A
+ D1=D1+ 8
+ GOSBVL #{DisableIntr}
+ D0=(5) #{TIMERCTRL.1}
+ C=DAT0 1
+ B=C P
+* Bit 1: whether the system uses it, as it does while a key is down.
+ C=C+C P
+ C=C+C P
+ C=C+C P
+ GOC shared
+* The timer always runs, so the highest bit means nothing here. Bit 2: that it wakes
+* the processor.
+ LC(1) #7
+ B=B&C P
+ LC(1) #4
+ C=C!B P
+ DAT0=C 1
+ D0=(5) #{TIMER1}
+ DAT0=A 1
+ LC(3) #1FF
+ OUT=C
+ SHUTDN
+* Otherwise the timer would also wake the processor when the program is over.
+ D0=(5) #{TIMERCTRL.1}
+ C=B P
+ DAT0=C 1
+awake:
+ GOSBVL #{AllowIntr}
+ RTN
+* Never delay what the system waits for, or sleep if that is already here.
+shared:
+ C=B P
+ C=C+C P
+ GOC awake
+ LC(1) #4
+ C=C!B P
+ DAT0=C 1
+ D0=(5) #{TIMER1}
+ C=DAT0 1
+ ?C<=A P
+ GOYES sooner
+ DAT0=A 1
+sooner:
+ LC(3) #1FF
+ OUT=C
+ SHUTDN
+ GOTO awake
+*
 * fn __hp48_peek(address: u32) -> u64
 * Reads 16 nibbles. This is the address of a nibble, not of a byte: objects can start
 * anywhere.

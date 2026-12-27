@@ -18,6 +18,7 @@ them or from any emulator, and the documents themselves are not in this repo.
 | RPLMAN, sections 3.1.7, 3.1.12 and 3.1.18 | format of complex numbers, hex strings (the user's binary integers) and lists |
 | "48GX Entries (Modified)" and "HP 48 Supported Entries" | `SKIPOB`, all prologs, and where ROM has the numbers from -9 to 9 |
 | Donnelly's book, section 11.11.3, and Jan Brittenson's example in "HP48SX Keyboard Input", appendix A | sleeping with `SHUTDN` until a key is pressed |
+| Donnelly's book, sections 11.11.1 and 11.11.3, and "HP 48 Supported Entries" | sleeping for a limited time: `TIMER1`, the bits of `TIMERCTRL.1`, `DisableIntr`, `AllowIntr` |
 | Donnelly's book, sections 10.1.5 and 10.2.7, and "ML-TIPS" for complements | decimal mode |
 | HP, ["HP48 RAM Entries"](https://www.hpcalc.org/hp48/programming/entries/ram_adr.zip) | how to find the variables for display and keys in every ROM version |
 | Joe Ervin, ["HP48SX Keyboard Input"](https://www.hpcalc.org/hp48/docs/programming/input.zip) | the system's key queue, key codes, table of pressed keys, interrupt handler |
@@ -45,6 +46,8 @@ extracted by script from the first two, so it is independent of the tables in
 - Sleeping: Brittenson's example also changes the detection of plug-in cards
   (`CARDCTL`) and executes `RSI`, Donnelly's does neither. We follow Donnelly, but keep
   interrupts on like Brittenson.
+- `TIMER1`: Donnelly's book says that 5 is a delay of 5/16 s. If it is over after 0, as
+  the simulator assumes, it is up to 6/16 s. `time::pause` is right in both cases.
 - `r=PC`, `rPCEX`: MLDL says the value is the address of the instruction itself,
   SASM only says "current PC". The simulator refuses to run them until this is
   confirmed, and the backend must not use them.

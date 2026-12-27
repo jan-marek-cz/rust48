@@ -228,3 +228,69 @@ near:
     assert!(program.relocations.is_sorted_by_key(|r| r.at));
     assert_eq!(relocate(&program, 0x80010), at(0x80010).nibbles);
 }
+
+/// Links functions `main`, `f1`, `f2` and so on, and counts how often the program
+/// contains a piece of code.
+fn count(functions: &[String], piece: &str) -> usize {
+    let mut source = format!(".global main\n.foldable\n{}", functions[0]);
+    let mut others = String::new();
+    for (i, function) in functions.iter().enumerate().skip(1) {
+        source += &format!("\n GOVLNG f{i}");
+        others += &format!("\n.global f{i}\n.foldable\n{function}");
+    }
+    let program = hex(&(source + &others)).unwrap();
+    let piece = hex(&format!(".global main\n{piece}")).unwrap();
+    program.matches(&piece).count()
+}
+
+#[test]
+fn repeated_code_becomes_a_routine() {
+    let work = " LC(5) #12345\n A=A+C A\n DAT1=A W\n D1=D1+ 16";
+    // Something different before and after.
+    let around = |i: usize, code: &str, end: &str| format!(" P= {i}\n{code}\n P= {i}{end}");
+    let three = |code: &str, end: &str| [1, 2, 3].map(|i| around(i, code, end));
+    assert_eq!(count(&three(work, ""), work), 1);
+    // Not worth it.
+    assert_eq!(count(&three(" LC(5) #12345", ""), " LC(5) #12345"), 3);
+    assert_eq!(count(&three(work, "")[..1], work), 1);
+
+    // The return stack has to be the same afterwards, so only the rest moves.
+    let push = format!(" RSTK=C\n{work}");
+    let pop = format!("{work}\n C=RSTK");
+    let both = format!("{push}\n C=RSTK");
+    assert_eq!(count(&three(&push, ""), &push), 0);
+    assert_eq!(count(&three(&push, ""), work), 1);
+    assert_eq!(count(&three(&pop, ""), &pop), 0);
+    assert_eq!(count(&three(&both, ""), &both), 1);
+
+    // A routine cannot call functions, but a common end can.
+    let call = " C=0 W\n GOSBVL #12345\n A=0 W\n B=0 W\n C=0 W";
+    let functions = |code: &str, end: &str| three(&code.replace("GOSBVL #12345", ".call g"), end);
+    let mut middle = functions(call, "").to_vec();
+    middle[2] += "\n.global g\n A=0 B";
+    let program = |functions: &[String]| count(functions, " A=0 W\n B=0 W\n C=0 W");
+    assert_eq!(program(&middle), 3);
+    let same_end = |i: usize| {
+        format!(
+            " P= {i}\n{}\n RTN",
+            call.replace("GOSBVL #12345", ".call g")
+        )
+    };
+    let mut ends: Vec<_> = (1..4).map(same_end).collect();
+    ends[0] = " P= 5".into();
+    ends[2] += "\n.global g\n A=0 B";
+    assert_eq!(program(&ends), 1);
+
+    // In loops, only if it is long.
+    let looped =
+        |code: &str| [1, 2, 3, 4, 5, 6].map(|i| format!("x:\n{}", around(i, code, "\n GOC x")));
+    let short = " LC(5) #12345\n A=A+C A\n C=0 A";
+    assert_eq!(count(&looped(short), short), 6);
+    assert_eq!(count(&looped(work), work), 1);
+
+    // Code that is not from the compiler stays as it is.
+    let source = ".global main\n P= 1\n{work}\n P= 2\n{work}\n P= 3\n{work}";
+    let program = hex(&source.replace("{work}", work)).unwrap();
+    let work = hex(&format!(".global main\n{work}")).unwrap();
+    assert_eq!(program.matches(&work).count(), 3);
+}

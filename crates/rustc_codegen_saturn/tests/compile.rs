@@ -799,8 +799,8 @@ fn interactive(libs: &Path, opt_level: &str) {
             &mut look,
         );
         // Most of the time, there is nothing to do.
-        if case == "keys" {
-            assert!(run.asleep > run.cycles / 2, "{}", run.asleep);
+        if ["keys", "pause", "repeat"].contains(&case) {
+            assert!(run.asleep > run.cycles / 2, "{case}: {}", run.asleep);
         }
         (run.outcome, last)
     };
@@ -855,8 +855,29 @@ fn interactive(libs: &Path, opt_level: &str) {
     expected += "On None false false\n";
     assert_eq!(start("keys", &events).0, output(expected));
 
-    // Down for 0.25 s, 1 s, and very shortly.
     let ms = |ms| ms * (hp48::CYCLES_PER_SECOND / 1000);
+    let events = [
+        (ms(300), Press(1)),
+        (ms(310), Release(1)),
+        (ms(900), Press(2)),
+        (ms(1800), Release(2)),
+        (ms(2100), Press(3)),
+    ];
+    for events in [&events[..], &[]] {
+        let hp48::Outcome::Output(text) = start("pause", events).0 else {
+            panic!("no output");
+        };
+        let mut lines = text.lines();
+        for line in lines.by_ref().take(3) {
+            let late: u32 = line.parse().unwrap();
+            assert!(late < 100, "{text}");
+        }
+        let keys: Vec<_> = lines.collect();
+        let expected = ["A false", "B false", "C true"];
+        assert_eq!(keys, expected[..events.len().min(3)]);
+    }
+
+    // Down for 0.25 s, 1 s, and very shortly.
     let events = [
         (ms(1000), Press(1)),
         (ms(1250), Release(1)),

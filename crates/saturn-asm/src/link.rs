@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::outline::Outliner;
 use crate::{Inst, parse_inst};
 
 /// Linked code, one nibble per element.
@@ -25,7 +26,7 @@ pub struct Relocation {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum Item<'a> {
+pub(crate) enum Item<'a> {
     Label(&'a str),
     Inst(Inst),
     /// The offset after a test; `None` is RTNYES.
@@ -44,7 +45,7 @@ enum Item<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Flexible {
+pub(crate) enum Flexible {
     Jump,
     Call,
     /// A jump if the test holds.
@@ -108,23 +109,25 @@ impl Flexible {
 }
 
 /// A function or a data object.
-struct Function<'a> {
-    name: &'a str,
+pub(crate) struct Function<'a> {
+    pub name: &'a str,
     /// Which unit it is from. Local symbols are only visible there.
-    source: usize,
+    pub source: usize,
     global: bool,
     /// Global, but other sources may define it as well.
     shared: bool,
+    /// Whether the linker made it.
+    is_routine: bool,
     /// In nibbles.
     align: u32,
-    items: Vec<(usize, Item<'a>)>,
+    pub items: Vec<(usize, Item<'a>)>,
     /// Whether it may have the same address as others that are equal.
-    foldable: bool,
+    pub foldable: bool,
     unsupported: Option<&'a str>,
 }
 
 /// All functions by name. Local ones are only found from their own source.
-struct Scope<'a> {
+pub(crate) struct Scope<'a> {
     global: HashMap<&'a str, usize>,
     local: HashMap<(usize, &'a str), usize>,
 }
@@ -148,7 +151,7 @@ impl<'a> Scope<'a> {
         Ok(scope)
     }
 
-    fn find(&self, source: usize, name: &str) -> Option<usize> {
+    pub fn find(&self, source: usize, name: &str) -> Option<usize> {
         self.local
             .get(&(source, name))
             .or_else(|| self.global.get(name))
@@ -165,7 +168,7 @@ pub fn link(sources: &[&str], entries: &[&str], origin: u32) -> Result<Program, 
         unit += 1;
         parse(&mut unit, source, &mut functions)?;
     }
-    let scope = Scope::new(&functions)?;
+    let mut scope = Scope::new(&functions)?;
 
     // Reachability, keeping who asked for what for error messages.
     let mut chosen = Vec::new();
@@ -200,7 +203,25 @@ pub fn link(sources: &[&str], entries: &[&str], origin: u32) -> Result<Program, 
         }
     }
 
-    let same = fold(&functions, &chosen, &scope);
+    let mut same = fold(&functions, &chosen, &scope);
+    // A routine replaces at least two items in two places each.
+    let items = chosen.iter().map(|index| functions[*index].items.len());
+    let names: Vec<_> = (0..items.sum::<usize>() / 4)
+        .map(|i| format!("__routine{i}"))
+        .collect();
+    let outliner = Outliner {
+        functions: &mut functions,
+        scope: &scope,
+        same: &mut same,
+        names: &names,
+        new: vec![],
+    };
+    let chosen = outliner.run(&chosen);
+    for &index in &chosen {
+        if functions[index].is_routine {
+            scope.global.insert(functions[index].name, index);
+        }
+    }
     let (nibbles, relocations, addresses) = place(&functions, &chosen, &scope, &same, origin)?;
     let globals = chosen.iter().filter(|index| functions[**index].global);
     let symbols = globals
@@ -337,6 +358,7 @@ fn parse<'a>(
                 source: *unit,
                 global: word != ".local",
                 shared: word == ".shared",
+                is_routine: false,
                 // Function pointers hold byte addresses.
                 align: 2,
                 items: vec![],
@@ -451,7 +473,7 @@ fn offset(base: u32, to: u32, nibs: u32) -> Result<i32, String> {
 }
 
 impl<'a> Item<'a> {
-    fn target(&self) -> Option<&'a str> {
+    pub fn target(&self) -> Option<&'a str> {
         match self {
             Item::Yes(target) => *target,
             Item::Ref(_, target, _)
@@ -462,7 +484,7 @@ impl<'a> Item<'a> {
         }
     }
 
-    fn without_target(&self) -> Item<'a> {
+    pub fn without_target(&self) -> Item<'a> {
         match self.clone() {
             Item::Yes(_) => Item::Yes(Some("")),
             Item::Ref(mnemonic, _, offset) => Item::Ref(mnemonic, "", offset),
@@ -473,7 +495,7 @@ impl<'a> Item<'a> {
         }
     }
 
-    fn len(&self) -> Result<u32, String> {
+    pub fn len(&self) -> Result<u32, String> {
         Ok(match self {
             Item::Label(_) => 0,
             Item::Inst(inst) => inst.encode().len() as u32,
@@ -495,7 +517,22 @@ impl<'a> Item<'a> {
 }
 
 impl<'a> Function<'a> {
-    fn labels(&self) -> HashSet<&'a str> {
+    /// One that the linker made. It sees the same symbols as `source`.
+    pub fn routine(name: &'a str, source: usize, items: Vec<(usize, Item<'a>)>) -> Self {
+        Function {
+            name,
+            source,
+            global: false,
+            shared: false,
+            is_routine: true,
+            align: 1,
+            items,
+            foldable: false,
+            unsupported: None,
+        }
+    }
+
+    pub fn labels(&self) -> HashSet<&'a str> {
         let labels = self.items.iter().filter_map(|(_, item)| match item {
             Item::Label(label) => Some(*label),
             _ => None,

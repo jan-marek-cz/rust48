@@ -61,6 +61,7 @@ way, there. Expected results:
 | `index` | `Before the bad index`, `panicked: overflow, bad index or similar` |
 | `overflow` | `1 to 20: 210`, `panicked: stack overflow` |
 | `exit` | `exit works` |
+| `timer` | counts down for 10 s, then `81936 ticks` (about 81,920 are right) and the keys that were pressed |
 | `nomem` | no text, but the error "Insufficient Memory" (needs a calculator with at most 128 KB) |
 
 `examples/stack` takes arguments from the calculator's stack:

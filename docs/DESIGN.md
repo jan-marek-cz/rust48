@@ -106,6 +106,11 @@ code small is leaving out most of that:
   all functions share. They call nothing, and need one level of RSTK.
 - The linker picks the shortest form of every jump and call that reaches, and
   folds functions and constants that are equal. Statics are never folded.
+- The linker also moves equal sequences of instructions from all compiled functions to
+  routines of their own (`outline.rs`). Common ends are reached by jumps. Others are
+  subroutines and take a level of RSTK, so they must not call functions. In loops, only
+  longer sequences move, and routines are placed between those who use them, because
+  near calls are shorter.
 - Blocks that certainly lead to undefined behavior are treated as unreachable.
 
 - Two registers, R2 and R3, hold the locals that loops use most and that are not
@@ -183,7 +188,12 @@ calculator yet.
 - `keys::wait` stops the processor with `SHUTDN` until an interrupt. The system's
   interrupt handler still does all the work. A key that arrives between the look at the
   queue and `SHUTDN` is not lost: the handler schedules an interrupt every 1/16 s
-  while a key is down. `Repeat` and `time::pause` do not sleep.
+  while a key is down.
+- `time::pause` and `Repeat` sleep, too, if there is at least 1/8 s left. A timer that
+  counts 1/16 s wakes the processor, and the rest is a busy loop, so that the length is
+  exact. While a key is down, the system uses the same timer, and the program never
+  makes it wait longer. Interrupts are off for each sleep, at most 1/2 s, so that the
+  system cannot change the timer just before it. It then handles what it missed.
 - `hp48_rt::stack`: arguments and results on the calculator's stack: real and
   complex numbers, binary integers, strings and lists. Programs that use it get a different loader and exit. RPL's `DEPTH` runs
   before the program. Objects are only taken off the stack at the end, and not after a
@@ -272,6 +282,28 @@ paths, changed after that:
 | `draw` | 17,837 | 15,970 |
 
 A program with a message of its own still needs the code that prints it.
+
+### Repeated code only once
+
+The sizes and times before include the check for stack overflow.
+
+| Program | Bytes before | Bytes now | Cycles before | Cycles now |
+| --- | ---: | ---: | ---: | ---: |
+| `average` | 12,832 | 10,714 | 433,223 | 411,030 |
+| `draw` | 16,198 | 13,596 | 5,135,903 | 5,145,648 |
+| `exit` | 3,015 | 2,583 | 59,750 | 54,884 |
+| `hello` | 6,473 | 5,401 | 690,083 | 698,574 |
+| `index` | 6,003 | 4,960 | 153,996 | 143,000 |
+| `math` | 11,904 | 9,675 | 1,536,815 | 1,529,099 |
+| `message` | 8,965 | 7,221 | 283,092 | 272,161 |
+| `overflow` | 5,859 | 4,816 | 261,059 | 259,489 |
+| `prime` | 14,455 | 11,807 | 3,400,893 | 3,402,674 |
+| `quadratic` | 14,081 | 11,686 | 490,999 | 468,266 |
+| `reverse` | 11,927 | 9,887 | 213,307 | 191,063 |
+| `sort` | 13,430 | 10,964 | 930,028 | 926,420 |
+
+That is 17 % smaller, and 3 % faster on average, because the start of a program copies
+less.
 
 ### Size without `core::fmt`
 
