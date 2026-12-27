@@ -28,14 +28,17 @@ cd examples/hello
 RUSTFLAGS="-Zcodegen-backend=$PWD/../../target/debug/librustc_codegen_saturn.so" cargo build
 ```
 
-That makes `target/saturn-hp48-none/debug/hello`, a binary file for the HP 48. With
-`cargo build --release` it is about half as large and faster, but arithmetic is not
-checked for overflow, and the file is in `release` instead of `debug`. Try it in the
-simulator first:
+That makes `target/saturn-hp48-none/debug/hello`, a binary file for the HP 48. Try
+it in the simulator first:
 
 ```sh
 ../../target/debug/saturn-sim target/saturn-hp48-none/debug/hello
 ```
+
+The examples are set up for small programs, with overflow checks and panic messages:
+see `[profile.dev]` in `Cargo.toml` and `build-std-features` in `.cargo/config.toml`.
+Copy both for a program of your own. `cargo build --release` leaves out the overflow
+checks, which makes little difference.
 
 Cargo does not notice when the backend changes: run `cargo clean` in
 `examples/hello` after that.

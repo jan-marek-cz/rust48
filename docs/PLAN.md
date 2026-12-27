@@ -197,8 +197,19 @@ In the first version, that was 78,334 and 130,718.
   | `examples/checks`, `math` | 2,538,569 | 1,806,394 | -29 % |
 
   The average of 19 programs is 38 % fewer cycles. Programs also got 7 to 11 %
-  smaller. The examples are built with `cargo build`. With `--release` they take
-  about half the space, because `core` then has no debug assertions.
+  smaller. The examples were built with debug assertions in `core`, unlike now.
+
+- **Compact settings.** The examples' defaults: overflow checks, but no debug
+  assertions, and `core`'s feature `optimize_for_size`. Panic messages stay.
+
+  | Program | Bytes before | Bytes now | Cycles before | Cycles now |
+  | --- | ---: | ---: | ---: | ---: |
+  | `hello` | 28,080 | 10,980 | 1,071,271 | 737,028 |
+  | `math` | 35,868 | 15,099 | 1,806,394 | 1,350,539 |
+  | `message` | 27,189 | 10,407 | 665,135 | 298,414 |
+  | `draw` | 35,658 | 17,837 | | |
+
+  Most of what is left in `hello` is `core::fmt`.
 
   Random programs with loops, checked arithmetic, closures and arrays gave the same
   results as on the host, over 30,000 calls at each of two optimization levels.
