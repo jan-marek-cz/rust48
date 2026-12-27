@@ -18,20 +18,20 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 Open a new terminal after that, so that it finds `cargo`.
 
-## Install Ferrosat
+## Install rust48
 
 ```sh
-git clone https://github.com/jan-marek-cz/ferrosat.git
-cd ferrosat
+git clone https://github.com/jan-marek-cz/rust48.git
+cd rust48
 rustup toolchain install
 ```
 
-The last command installs the exact version of Rust that Ferrosat needs. Other Rust
+The last command installs the exact version of Rust that rust48 needs. Other Rust
 projects keep theirs.
 
 ## Make a project
 
-Still in `ferrosat`, with a directory of your choice. Its last part is the name of the
+Still in `rust48`, with a directory of your choice. Its last part is the name of the
 program:
 
 ```sh
@@ -157,12 +157,12 @@ cp target/saturn-hp48-none/debug/square square.hp
   }
   ```
 
-- **After an update of Ferrosat**: run `cargo build --workspace` there, and `cargo clean`
+- **After an update of rust48**: run `cargo build --workspace` there, and `cargo clean`
   in your project. Cargo does not notice that the compiler changed.
-- **After moving Ferrosat, or on another computer**: `ferrosat` in your project is a link
+- **After moving rust48, or on another computer**: `rust48` in your project is a link
   to the old place, or is missing. Git ignores it, and nothing else in the project depends
   on the computer. Make a new one there:
 
   ```sh
-  ln -sfn /path/to/ferrosat ferrosat
+  ln -sfn /path/to/rust48 rust48
   ```

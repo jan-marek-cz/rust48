@@ -211,11 +211,11 @@ impl Emitter {
         // The routines are in `enter.s`.
         let large = |name| format!(" LC(5) #{need:X}\n .call {name}\n");
         let start = if save && need <= small {
-            " .call __ferrosat_enter\n".into()
+            " .call __rust48_enter\n".into()
         } else if save {
-            large("__ferrosat_enter_large")
+            large("__rust48_enter_large")
         } else if check || frame - self.lowest > small {
-            large("__ferrosat_check")
+            large("__rust48_check")
         } else {
             String::new()
         };

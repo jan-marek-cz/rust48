@@ -1,4 +1,4 @@
-# Ferrosat
+# rust48
 
 Experimental Rust compiler backend for the HP Saturn CPU (HP 48G/G+/GX).
 

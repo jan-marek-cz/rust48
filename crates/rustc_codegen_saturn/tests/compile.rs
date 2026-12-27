@@ -24,10 +24,10 @@ mod memory;
 #[path = "fixtures/milestone1.rs"]
 mod milestone1;
 
-const PANIC: &str = "__ferrosat_panic";
+const PANIC: &str = "__rust48_panic";
 /// Stops the simulator with an illegal instruction (0E8x).
-const RUNTIME: &str = ".global __ferrosat_panic\n GOVLNG #FFFF0\n\
-                       .global __ferrosat_panic_in_core\n GOVLNG #FFFF0\n\
+const RUNTIME: &str = ".global __rust48_panic\n GOVLNG #FFFF0\n\
+                       .global __rust48_panic_in_core\n GOVLNG #FFFF0\n\
                        .global __hp48_overflowed\n GOVLNG #FFFF0\n\
                        .global __hp48_state\n BSS 8";
 

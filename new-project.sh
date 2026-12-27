@@ -17,7 +17,7 @@ name=$(basename "$project")
     fail "\`$name\` is not a good name: use small letters, digits, - and _"
 [ ! -e "$project" ] || fail "$project exists already"
 
-echo "Building Ferrosat..."
+echo "Building rust48..."
 (cd "$root" && cargo build --workspace)
 [ -e "$root/target/debug/librustc_codegen_saturn.so" ] ||
     fail "the compiler is not where it should be. Only Linux is supported so far."
@@ -26,7 +26,7 @@ mkdir -p "$project/src" "$project/.cargo"
 for file in Cargo.toml .cargo/config.toml .gitignore src/main.rs; do
     sed "s/{{name}}/$name/" "$root/template/$file" >"$project/$file"
 done
-ln -s "$root" "$project/ferrosat"
+ln -s "$root" "$project/rust48"
 cp "$root/rust-toolchain.toml" "$project/"
 
 cat <<END

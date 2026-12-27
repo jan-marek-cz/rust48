@@ -1,11 +1,11 @@
-# `ferrosat` is a link to where Ferrosat is on this computer.
+# `rust48` is a link to where rust48 is on this computer.
 [build]
-target = "ferrosat/crates/rustc_codegen_saturn/targets/saturn-hp48-none.json"
-rustc-wrapper = "ferrosat/rustc-hp48"
+target = "rust48/crates/rustc_codegen_saturn/targets/saturn-hp48-none.json"
+rustc-wrapper = "rust48/rustc-hp48"
 
 # `cargo run` starts the simulator.
 [target.saturn-hp48-none]
-runner = ["ferrosat/target/debug/saturn-sim"]
+runner = ["rust48/target/debug/saturn-sim"]
 
 [unstable]
 build-std = ["core"]

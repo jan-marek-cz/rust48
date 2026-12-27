@@ -6,7 +6,7 @@
 *
 * For functions that call others: also moves the return address to the stack. This
 * does not say how much the function needs, so that has to fit the reserve.
-.global __ferrosat_enter
+.global __rust48_enter
  C=RSTK
  B=C A
  C=RSTK
@@ -27,7 +27,7 @@ full:
  .jump __hp48_stack_full
 *
 * The same as the first one. C says how many nibbles below D1 the function needs.
-.global __ferrosat_enter_large
+.global __rust48_enter_large
  D=C A
  C=RSTK
  B=C A
@@ -36,7 +36,7 @@ full:
  .jump __hp48_stack_lower
 *
 * The same, but the return address stays where it is.
-.global __ferrosat_check
+.global __rust48_check
  D=C A
  C=RSTK
  B=C A

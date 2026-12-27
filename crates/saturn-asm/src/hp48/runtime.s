@@ -12,7 +12,7 @@
 *
 * Checks that the compiler inserts jump here. D1 is somewhere in the frame, which
 * nobody needs any more, but it has to be aligned for a call.
-.global __ferrosat_panic
+.global __rust48_panic
  P= 0
  AD1EX
  LC(5) #FFFF8
@@ -21,7 +21,7 @@
  .jump __hp48_panicked
 *
 * The same for panics inside `core`.
-.global __ferrosat_panic_in_core
+.global __rust48_panic_in_core
  P= 0
  AD1EX
  LC(5) #FFFF8
