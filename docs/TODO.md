@@ -4,14 +4,29 @@ In the suggested order. How things work now is in [DESIGN.md](DESIGN.md).
 
 ## 1. Gaps in Rust
 
-Ordinary code can run into these. The linker reports them, so nothing is miscompiled.
+Parts of normal Rust that the compiler cannot translate yet. If a program needs one, the
+build stops with "is not supported" and says what. Nothing is miscompiled.
 
-- [ ] Checked 64-bit multiplication. `hp48-rt` already had to avoid it.
-- [ ] `saturating_add`, `saturating_sub` and `swap_bytes`
-- [ ] Arithmetic on 128-bit integers. Casts and comparisons work.
-- [ ] A real `compiler_builtins` replacement
-- [ ] `f32` and `f64`
-- [ ] Rare: trait upcasting, tail calls, coroutines, types aligned to more than 4 bytes
+First, because ordinary code with whole numbers runs into them:
+
+- [ ] Multiplication of 64-bit numbers with the overflow check, which is on by default:
+      `a * b` with `i64` or `u64`. `hp48-rt` already had to avoid it.
+- [ ] Addition and subtraction that stop at the limit: `a.saturating_add(b)`,
+      `a.saturating_sub(b)`
+- [ ] Reversing the order of bytes: `x.swap_bytes()`, `x.to_be_bytes()`
+
+Later:
+
+- [ ] `f32` and `f64`. The processor has no instructions for them, so they would be slow
+      and large. Decide after arithmetic for `Real`, which may be the better choice for
+      calculator programs: it has 12 decimal digits, like the calculator.
+- [ ] A real `compiler_builtins` replacement, the support library that Rust expects.
+      Programs do not use it directly.
+
+Only if a program needs it:
+
+- [ ] Arithmetic on `u128` and `i128`. Casts and comparisons work.
+- [ ] Trait upcasting, tail calls, coroutines, types aligned to more than 4 bytes
 
 ## 2. Real numbers
 
