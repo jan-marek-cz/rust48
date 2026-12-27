@@ -9,7 +9,7 @@ for argument in "$@"; do
         root=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
         backend=$root/target/debug/librustc_codegen_saturn.so
         if [ ! -e "$backend" ]; then
-            echo "error: Ferrosat is not built. Run \`cargo build --workspace\` in $root" >&2
+            echo "error: rust48 is not built. Run \`cargo build --workspace\` in $root" >&2
             exit 1
         fi
         exec "$@" "-Zcodegen-backend=$backend"

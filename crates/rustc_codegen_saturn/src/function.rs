@@ -37,9 +37,9 @@ use crate::frame::{Layout, Locals, Moves, has_no_effect, unused_locals, weights}
 use crate::place::{Base, Slot, is_simple_factor};
 
 /// Defined by the runtime. Never returns.
-pub const PANIC: &str = "__ferrosat_panic";
+pub const PANIC: &str = "__rust48_panic";
 /// The same for a panic inside `core`, instead of its message.
-pub const PANIC_IN_CORE: &str = "__ferrosat_panic_in_core";
+pub const PANIC_IN_CORE: &str = "__rust48_panic_in_core";
 
 /// Frame slots start on this boundary, in bytes.
 const SLOT_ALIGN: u64 = 4;
@@ -2537,7 +2537,7 @@ fn checked_signed(out: &mut Emitter, op: char, int: Int, panics: bool) {
     out.op(format_args!("GONC {fine}"));
     out.label(&overflow);
     if panics {
-        out.op(".jump __ferrosat_panic");
+        out.op(".jump __rust48_panic");
     } else {
         out.ops(&["LC(1) 8", "A=A+C P", "P= 0", "C=0 W", "C=C+1 A", "RTN"]);
     }

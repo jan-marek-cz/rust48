@@ -95,7 +95,7 @@ fn files_contain_the_object() {
 #[test]
 fn panics_end_the_program() {
     // From inside a call, with D1 at an odd address.
-    let source = HI.replace(".call far", "D1=D1- 5\n P= 3\n .call __ferrosat_panic");
+    let source = HI.replace(".call far", "D1=D1- 5\n P= 3\n .call __rust48_panic");
     let nibbles = hp48::object(&[&source], Memory::default()).unwrap();
     let run = run(&nibbles, 0x81001, LIMIT).unwrap();
     assert_eq!(run.outcome, Outcome::Output(String::new()));

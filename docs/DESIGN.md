@@ -1,4 +1,4 @@
-# Ferrosat design
+# rust48 design
 
 What is still open is in [TODO.md](TODO.md).
 
@@ -50,11 +50,11 @@ part of the program image, so it has to run from RAM. Copies of up to 64 bytes
 are unrolled, larger ones loop.
 
 Bounds checks, overflow checks and the like jump straight to
-`__ferrosat_panic`, without a message. `panic!` goes through `core` to the
+`__rust48_panic`, without a message. `panic!` goes through `core` to the
 program's `#[panic_handler]`, with message and location.
 
 With `-Copt-level=2` or more, panics whose location is inside `core` jump to
-`__ferrosat_panic_in_core`, and `hp48-rt` prints "panicked in core". Their messages
+`__rust48_panic_in_core`, and `hp48-rt` prints "panicked in core". Their messages
 say more about `core` than about the program, and brought the formatting code into
 every program. Panics that `core` blames on its caller, like `unwrap`, slice ranges
 and `RefCell` borrows, keep message and location. A few mistakes of the program
