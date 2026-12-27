@@ -163,3 +163,51 @@ fn equal_functions_are_folded_if_allowed() {
     assert!(!same);
     assert_eq!((folded, separate), (10 + 6 + 4, 10 + 16));
 }
+
+/// Moves a program that was linked at address 0.
+fn relocate(program: &saturn_asm::Program, base: u32) -> Vec<u8> {
+    let mut nibbles = program.nibbles.clone();
+    for relocation in &program.relocations {
+        let field = &mut nibbles[relocation.at as usize..][..5];
+        let old = field.iter().rev().fold(0, |v, n| v << 4 | u32::from(*n));
+        let new = old + if relocation.bytes { base / 2 } else { base };
+        for (i, nibble) in field.iter_mut().enumerate() {
+            *nibble = (new >> (4 * i)) as u8 & 0xF;
+        }
+    }
+    nibbles
+}
+
+#[test]
+fn relocated_programs_are_like_linked_ones() {
+    let source = "
+.global main
+ GOSBVL far
+ GOVLNG far
+ D0=(5) data+1
+ D1=(5) data
+ LC(5) data+2
+ LC(5) #12345
+ GOVLNG #12345
+ .loadpointer data+3
+ .call far
+ .jump far
+ .branch far ?A=0 W
+ .branch near ?A=0 W
+near:
+ GOTO near
+ BSS 40000
+.global data
+ .align 4
+ .pointer main+1
+ .pointer far
+.global far
+ .call main
+ RTN";
+    let at = |origin| link(&[source], &["main"], origin).unwrap();
+    let program = at(0);
+    // 6 explicit, 4 far jumps and calls, 2 in the data.
+    assert_eq!(program.relocations.len(), 12);
+    assert!(program.relocations.is_sorted_by_key(|r| r.at));
+    assert_eq!(relocate(&program, 0x80010), at(0x80010).nibbles);
+}

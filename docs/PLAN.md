@@ -193,11 +193,38 @@ Before the work on code size, that was 78,334 and 130,718.
 
 ### 5. `hp48-rt` and hardware
 
-- Save and restore the RPL registers, set up the Rust stack in memory obtained
-  from the system, and keep interrupts working.
-- Emit a transferable HP 48 binary with a relocation strategy: the system moves
-  objects, while constants with function addresses are absolute.
-- Check in an emulator with the user's own ROM, then on an HP 48G+.
+Done, but only tested in the simulator:
+
+- `rustc` links a `bin` crate straight into a file for the calculator, without a
+  separate linker. `examples/hello` is a normal Cargo project.
+- The file holds an RPL program, `:: GARBAGE CODE ... ENDCODE ;`. Its loader is
+  position-independent. It allocates one string with `MAKE$N`, copies the program
+  into that, adds the string's address to every absolute address, and calls
+  `main`. So every run starts with fresh statics, and the stored object never
+  changes.
+- That string also contains the output buffer and the Rust stack, by default 1 KB
+  and 4 KB. At the end the output moves to its start, the rest is cut off, and the
+  string is on the calculator's stack. There is no second allocation, so nothing
+  can collect the running program as garbage.
+- `hp48-rt` has `print!`, `exit` and the panic handler. A panic leaves its message
+  in the output. Checks that the compiler inserts have a fixed message.
+- Interrupts stay enabled. They need 3 of the 8 return stack levels, and tests
+  check that programs use at most 5.
+- The simulator imitates the four ROM routines from their documentation, and
+  fills with garbage everything that they may change.
+
+Next:
+
+- Run `hello` in an emulator with the user's own ROM, then on an HP 48G+. Only that
+  shows whether the documentation, and our reading of it, are right.
+- Compare the simulator's cycle counts with the real time.
+
+Not done:
+
+- Input: programs cannot read the stack or keys, or draw.
+- A program is in memory twice while it runs, so about 60 KB is the most that fits
+  a 48G+.
+- Nothing notices a stack overflow. It overwrites the output, then the program.
 
 ## Risks
 

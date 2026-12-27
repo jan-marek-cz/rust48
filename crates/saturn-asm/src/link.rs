@@ -11,6 +11,17 @@ pub struct Program {
     pub nibbles: Vec<u8>,
     /// Nibble addresses of the global symbols that were linked in.
     pub symbols: BTreeMap<String, u32>,
+    /// What to change to run the program elsewhere, in ascending order.
+    pub relocations: Vec<Relocation>,
+}
+
+/// Five nibbles that hold an address in the program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Relocation {
+    /// Where, in nibbles from the start of the program.
+    pub at: u32,
+    /// Whether it is a byte address, as in Rust pointers, or a nibble address.
+    pub bytes: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -41,6 +52,15 @@ enum Flexible {
 }
 
 impl Flexible {
+    /// Whether a form contains the address, not the distance to it. It is at the
+    /// end then.
+    fn is_absolute(self, form: usize) -> bool {
+        match self {
+            Flexible::Call => form == 2,
+            Flexible::Jump | Flexible::Branch(_) => form == 3,
+        }
+    }
+
     /// The code for one of the possible forms, which get longer and reach
     /// further. Fails if this one does not reach, or does not exist.
     fn encode(self, form: usize, at: u32, to: u32) -> Result<Vec<u8>, String> {
@@ -168,7 +188,7 @@ pub fn link(sources: &[&str], entries: &[&str], origin: u32) -> Result<Program, 
     }
 
     let same = fold(&functions, &chosen, &scope);
-    let (nibbles, addresses) = place(&functions, &chosen, &scope, &same, origin)?;
+    let (nibbles, relocations, addresses) = place(&functions, &chosen, &scope, &same, origin)?;
     let globals = chosen.iter().filter(|index| functions[**index].global);
     let symbols = globals
         .map(|i| (functions[*i].name.to_owned(), addresses[&same[i]]))
@@ -177,6 +197,7 @@ pub fn link(sources: &[&str], entries: &[&str], origin: u32) -> Result<Program, 
         origin,
         nibbles,
         symbols,
+        relocations,
     })
 }
 
@@ -217,15 +238,17 @@ fn fold(functions: &[Function], chosen: &[usize], scope: &Scope) -> HashMap<usiz
     }
 }
 
-/// Assigns addresses and encodes everything. Returns the code and the address of
-/// every function.
+/// Code, its relocations, and the address of every function.
+type Placed = (Vec<u8>, Vec<Relocation>, HashMap<usize, u32>);
+
+/// Assigns addresses and encodes everything.
 fn place(
     functions: &[Function],
     chosen: &[usize],
     scope: &Scope,
     same: &HashMap<usize, usize>,
     origin: u32,
-) -> Result<(Vec<u8>, HashMap<usize, u32>), String> {
+) -> Result<Placed, String> {
     let used = chosen.iter().copied().filter(|index| same[index] == *index);
     let chosen: Vec<_> = used.collect();
     let mut sizes = Vec::new();
@@ -249,16 +272,23 @@ fn place(
         }
         let mut done = true;
         let mut nibbles = Vec::new();
+        let mut relocations = Vec::new();
         for ((index, sizes), forms) in chosen.iter().zip(&mut sizes).zip(&mut forms) {
             let function = &functions[*index];
             nibbles.resize((addresses[index] - origin) as usize, 0);
             let find = |name: &str| {
                 addresses[&same[&scope.find(function.source, name).expect("reachable")]]
             };
-            done &= function.emit(addresses[index], find, sizes, forms, &mut nibbles)?;
+            let start = addresses[index];
+            let (complete, found) = function.emit(start, find, sizes, forms, &mut nibbles)?;
+            done &= complete;
+            relocations.extend(found.into_iter().map(|(address, bytes)| Relocation {
+                at: address - origin,
+                bytes,
+            }));
         }
         if done {
-            return Ok((nibbles, addresses));
+            return Ok((nibbles, relocations, addresses));
         }
     }
 }
@@ -453,7 +483,8 @@ impl<'a> Function<'a> {
     }
 
     /// Encodes the function at address `start`. Returns false if some branches
-    /// needed a longer form, so that the result is not usable yet.
+    /// needed a longer form, so that the result is not usable yet, and where
+    /// there are absolute addresses, and whether these count bytes.
     fn emit(
         &self,
         start: u32,
@@ -461,7 +492,8 @@ impl<'a> Function<'a> {
         sizes: &mut [u32],
         forms: &mut [usize],
         out: &mut Vec<u8>,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Vec<(u32, bool)>), String> {
+        let mut relocations = Vec::new();
         let mut labels = HashMap::new();
         let mut address = start;
         for ((line, item), size) in self.items.iter().zip(&*sizes) {
@@ -504,6 +536,14 @@ impl<'a> Function<'a> {
                 Item::Ref(mnemonic, target, offset) => {
                     let to = find(target) + offset;
                     out.extend(reference(mnemonic, at, to).map_err(context)?.encode());
+                    // All these end with the address.
+                    match *mnemonic {
+                        "GOSBVL" | "GOVLNG" | "D0=(5)" | "D1=(5)" | "LC(5)" => {
+                            relocations.push((next - 5, false));
+                        }
+                        "GOC" | "GONC" | "GOTO" | "GOLONG" | "GOSUB" | "GOSUBL" => {}
+                        _ => return Err(context(format!("{mnemonic} with a symbol"))),
+                    }
                 }
                 Item::Flexible(kind, target) => {
                     let to = find(target);
@@ -516,21 +556,26 @@ impl<'a> Function<'a> {
                     };
                     done &= sizes[i] == code.len() as u32;
                     sizes[i] = code.len() as u32;
+                    if kind.is_absolute(forms[i]) {
+                        relocations.push((at + sizes[i] - 5, false));
+                    }
                     out.extend(code);
                 }
                 Item::LoadPointer(target, offset) => {
                     let to = byte_address(find(target), target).map_err(context)? + offset;
                     out.extend(reference("LC(5)", at, to).map_err(context)?.encode());
+                    relocations.push((next - 5, true));
                 }
                 Item::Data(data) => out.extend(data),
                 Item::Zeros(n) => out.resize(out.len() + *n as usize, 0),
                 Item::Pointer(target, offset) => {
                     let to = byte_address(find(target), target).map_err(context)? + offset;
                     out.extend((0..8).map(|i| (to >> (4 * i)) as u8 & 0xF));
+                    relocations.push((at, true));
                 }
             }
         }
-        Ok(done)
+        Ok((done, relocations))
     }
 }
 

@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::LazyLock;
 
 use saturn_asm::{Program, Ptr};
-use saturn_sim::{Cpu, Trap};
+use saturn_sim::{Cpu, Trap, hp48};
 
 #[path = "fixtures/abstractions.rs"]
 mod abstractions;
@@ -40,9 +40,7 @@ fn build_libs(name: &str, opt_level: &str) -> PathBuf {
         .args(["--crate-name=core", "--cap-lints=allow"])
         .arg(format!("-Copt-level={opt_level}"))
         .arg(core));
-    run(rustc(&out)
-        .arg("--emit=metadata")
-        .arg(fixture("compiler_builtins")));
+    run(rustc(&out).arg(fixture("compiler_builtins")));
     run(rustc(&out).arg(fixture("upstream")));
     run(rustc(&out).arg(fixture("panic_handler")));
     out
@@ -54,6 +52,13 @@ fn fixture(name: &str) -> PathBuf {
 
 /// `rustc` configured for the Saturn target, writing to and linking from `dir`.
 fn rustc(dir: &Path) -> Command {
+    let mut cmd = rustc_for_programs(dir);
+    cmd.arg("--crate-type=rlib");
+    cmd
+}
+
+/// The same without a crate type.
+fn rustc_for_programs(dir: &Path) -> Command {
     // Cargo puts the dylib in the profile directory, somewhere above this test.
     let exe = env::current_exe().unwrap();
     let backend = exe
@@ -63,18 +68,13 @@ fn rustc(dir: &Path) -> Command {
         .expect("backend dylib not found");
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("targets/saturn-hp48-none.json");
     let mut cmd = Command::new("rustc");
-    cmd.args([
-        "-Zunstable-options",
-        "-Zthreads=4",
-        "--edition=2024",
-        "--crate-type=rlib",
-    ])
-    .arg(format!("-Zcodegen-backend={}", backend.display()))
-    .arg("--target")
-    .arg(target)
-    .arg("-L")
-    .arg(dir)
-    .current_dir(dir);
+    cmd.args(["-Zunstable-options", "-Zthreads=4", "--edition=2024"])
+        .arg(format!("-Zcodegen-backend={}", backend.display()))
+        .arg("--target")
+        .arg(target)
+        .arg("-L")
+        .arg(dir)
+        .current_dir(dir);
     cmd
 }
 
@@ -457,4 +457,71 @@ fn memory_matches_the_host() {
         ("panics", memory::panics),
     ];
     check_functions("memory", &functions);
+}
+
+/// Compiles `source` like Cargo would, with `hp48-rt`, and runs it.
+fn run_program(
+    libs: &Path,
+    opt_level: &str,
+    source: &Path,
+    name: &str,
+    args: &[&str],
+) -> hp48::Run {
+    let out = libs.join(format!("{name}.hp48"));
+    run(rustc_for_programs(libs)
+        .args([
+            "--crate-type=bin",
+            "--extern=hp48_rt",
+            "-Coverflow-checks=on",
+        ])
+        .arg(format!("-Copt-level={opt_level}"))
+        .args(args)
+        .arg("-o")
+        .arg(&out)
+        .arg(source));
+    let file = std::fs::read(out).unwrap();
+    let run = hp48::run(&hp48::object(&file).unwrap(), 0x81001, 100_000_000).unwrap();
+    println!("{name}: {} bytes, {} cycles", file.len(), run.cycles);
+    assert!(run.return_levels <= hp48::MAX_RETURN_LEVELS);
+    run
+}
+
+#[test]
+fn programs_for_the_calculator() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let hello = root.join("examples/hello/src/main.rs");
+    let output = |text: &str| hp48::Outcome::Output(text.to_owned());
+    std::thread::scope(|scope| {
+        for (kind, libs, opt_level) in [("debug", &LIBS, "1"), ("optimised", &OPTIMISED, "2")] {
+            let (root, hello) = (&root, &hello);
+            scope.spawn(move || {
+                run(rustc(libs)
+                    .args(["--crate-name=hp48_rt", &format!("-Copt-level={opt_level}")])
+                    .arg(root.join("crates/hp48-rt/src/lib.rs")));
+                let hello = run_program(libs, opt_level, hello, &format!("{kind}-hello"), &[]);
+                let text = "Hello from Rust!\nPrimes: 2 3 5 7 11 13 17 19 23 29";
+                assert_eq!(hello.outcome, output(text));
+
+                let case = |case: &str, arg: &str| {
+                    let cfg = format!("--cfg=case=\"{case}\"");
+                    let name = format!("{kind}-{case}");
+                    let mut args = vec![cfg.as_str()];
+                    args.extend((!arg.is_empty()).then_some(arg));
+                    run_program(libs, opt_level, &fixture("program"), &name, &args).outcome
+                };
+                assert_eq!(case("nothing", ""), output(""));
+                assert_eq!(case("exit", ""), output("before"));
+                let hp48::Outcome::Output(text) = case("message", "") else {
+                    panic!("no output");
+                };
+                assert!(text.starts_with("before\npanicked at "), "{text}");
+                assert!(text.ends_with("program.rs:28:5:\nnumber 42"), "{text}");
+                let checked = "before\npanicked: overflow, bad index or similar";
+                assert_eq!(case("overflow", ""), output(checked));
+                assert_eq!(case("long", "-Clink-arg=--output=10"), output("0123456789"));
+                let too_much = "-Clink-arg=--stack=200000";
+                assert_eq!(case("nothing", too_much), hp48::Outcome::NoMemory);
+            });
+        }
+    });
 }

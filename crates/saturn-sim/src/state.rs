@@ -70,6 +70,11 @@ pub struct ReturnStack {
 }
 
 impl ReturnStack {
+    /// How many levels are in use.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
     pub fn push(&mut self, addr: u32) {
         self.overflowed |= self.depth == 8;
         self.levels.copy_within(0..7, 1);

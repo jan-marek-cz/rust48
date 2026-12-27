@@ -26,6 +26,7 @@ mod emit;
 mod frame;
 mod function;
 mod intrinsic;
+mod link;
 mod place;
 
 use std::any::Any;
@@ -70,7 +71,7 @@ impl CodegenBackend for SaturnBackend {
     }
 
     fn supported_crate_types(&self, _sess: &Session) -> Vec<CrateType> {
-        vec![CrateType::Rlib]
+        vec![CrateType::Rlib, CrateType::Executable]
     }
 
     fn target_cpu(&self, sess: &Session) -> String {
@@ -107,10 +108,18 @@ impl CodegenBackend for SaturnBackend {
         &self,
         sess: &Session,
         modules: CompiledModules,
-        crate_info: CrateInfo,
+        mut crate_info: CrateInfo,
         metadata: EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
+        let types = &mut crate_info.crate_types;
+        if let Some(index) = types.iter().position(|t| *t == CrateType::Executable) {
+            types.remove(index);
+            if let Err(e) = link::executable(sess, &modules, &crate_info, outputs) {
+                sess.dcx().fatal(e);
+            }
+        }
+        // This also removes the temporary files.
         let builder = &ArArchiveBuilderBuilder;
         link_binary(
             sess,

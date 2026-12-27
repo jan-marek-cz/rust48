@@ -8,6 +8,11 @@ them or from any emulator, and the documents themselves are not in this repo.
 | HP, "SASM" Saturn assembler manual, [HTML edition](https://www.hpcalc.org/contents/1747/sasm.html) | opcodes and carry effects (opcode appendix), field select table, extended instructions |
 | Same manual, [text edition](https://www.hpcalc.org/contents/4263/Hptools/doc/SASM.DOC) | cycle counts, instruction semantics |
 | Jan Brittenson, ["HP 48SX MLDL"](https://literature.hpcalc.org/community/hp48sx-mldl.pdf), section 4.4 | cross-checks, branch bases, `PC=r` family |
+| HP, ["RPLMAN"](https://www.hpcalc.org/details/1743) (also in the HP Tools), sections 3.1.15 to 3.1.17 | format of code, string and program objects |
+| Jim Donnelly (HP), ["HP 48 Supported Entries"](https://www.hpcalc.org/hp48/programming/entries/48entry.zip) | addresses of ROM routines and prologs |
+| ["48GX Entries (Modified)"](https://www.hpcalc.org/hp48/programming/entries/entries.zip) | what `SAVPTR`, `GETPTR`, `MAKE$N`, `Shrink$` and `GPPushA` expect, return and change |
+| Jim Donnelly, ["Introduction to System RPL and Assembly Language"](https://www.hpcalc.org/hp48/docs/programming/jdsysasm.zip), chapters 10 and 11 | cross-check of these routines, file header, state of RPL |
+| Mika Heiskanen in ["Safe Garbage Collection"](https://www.hpcalc.org/hp48/docs/programming/garbage2.txt) | why `GARBAGE` comes before `CODE` |
 
 `crates/saturn-asm/tests/opcodes.txt` lists the documented opcodes. It was
 extracted by script from the first two, so it is independent of the tables in
@@ -23,6 +28,9 @@ extracted by script from the first two, so it is independent of the tables in
 - `r=r+1`: MLDL says carry is not affected, both SASM editions say it is. We
   follow SASM.
 - `P=P+1`: MLDL says carry is not affected, SASM says it is. We follow SASM.
+- Interrupts: Donnelly's book reserves 2 levels of the return stack for them,
+  ["Introduction to Saturn Assembly Language"](https://www.hpcalc.org/hp48/docs/programming/asm-text.zip)
+  says 3. We leave 3 free.
 - `r=PC`, `rPCEX`: MLDL says the value is the address of the instruction itself,
   SASM only says "current PC". The simulator refuses to run them until this is
   confirmed, and the backend must not use them.

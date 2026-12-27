@@ -18,6 +18,31 @@ real HP 48G+. See [docs/PLAN.md](docs/PLAN.md) for the design and current status
 cargo test --workspace
 ```
 
+## Running a program
+
+`examples/hello` prints a few lines. Build the backend, then the program:
+
+```sh
+cargo build --workspace
+cd examples/hello
+RUSTFLAGS="-Zcodegen-backend=$PWD/../../target/debug/librustc_codegen_saturn.so" cargo build
+```
+
+That makes `target/saturn-hp48-none/debug/hello`, a binary file for the HP 48. Try
+it in the simulator first:
+
+```sh
+../../target/debug/saturn-sim target/saturn-hp48-none/debug/hello
+```
+
+Cargo does not notice when the backend changes: run `cargo clean` in
+`examples/hello` after that.
+
+**No program has run on a real calculator or with a real ROM yet.** A crash can
+erase the calculator's memory, so make a backup, and use an emulator first. After
+loading the file into a variable, or transferring it with Kermit in binary mode,
+evaluate the variable. The output is a string on level 1.
+
 ## License
 
 MIT or Apache-2.0, at your option.

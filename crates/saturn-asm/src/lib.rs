@@ -32,11 +32,12 @@
 //! ```
 
 mod archive;
+pub mod hp48;
 mod inst;
 mod link;
 mod parse;
 
 pub use archive::objects;
 pub use inst::{Alu, Cond, Field, Inst, Ptr, Reg, Size};
-pub use link::{Program, link};
+pub use link::{Program, Relocation, link};
 pub use parse::parse_inst;
