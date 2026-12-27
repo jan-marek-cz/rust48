@@ -77,10 +77,10 @@ own font.
 
 There is also a 3D game, [`examples/hunt`](examples/hunt/src/main.rs):
 
-![A robot in a maze, seen from inside](docs/images/hunt.png)
+![Walking through a maze, seen from inside, and picking up a battery](docs/images/hunt.gif)
 
 The pictures of the planet and the game are from the simulator, which is part of this
-repository.
+repository. The game runs at about the speed of a 48G.
 
 **The examples work in an emulator with a real ROM (Emu48 for Android), but no
 program has run on a real calculator yet.** A crash can erase the calculator's memory, so
