@@ -460,7 +460,10 @@ fn loops_match_the_host() {
 
 #[test]
 fn memory_matches_the_host() {
-    let functions: [Function; 15] = [
+    let functions: [Function; 18] = [
+        ("long_copies", memory::long_copies),
+        ("copied_iterator", memory::copied_iterator),
+        ("cloned_iterator", memory::cloned_iterator),
         ("dead_stores", memory::dead_stores),
         ("aliases", memory::aliases),
         ("overlapping", memory::overlapping),
@@ -885,7 +888,7 @@ fn real_numbers() {
 
 /// Programs that take arguments from the calculator's stack and leave results.
 fn arguments(root: &Path, libs: &Path, opt_level: &str) {
-    use hp48::Object::{Other, Real as Number, Text};
+    use hp48::Object::{Complex, Hex, List, Other, Real as Number, Text};
     let run = |source: &Path, case: &str, args: &[&str], stack: &[_]| {
         let cfg = format!("--cfg=case=\"{case}\"");
         let args: Vec<_> = [cfg.as_str()].iter().chain(args).copied().collect();
@@ -903,14 +906,14 @@ fn arguments(root: &Path, libs: &Path, opt_level: &str) {
     };
     let text = |text: &str| Text(text.into());
     let number = |mantissa, exponent| Number(Real::new(mantissa, exponent).unwrap().to_bits());
-    // The highest nibble of a prolog is part of the address, too.
-    let list = Other(0x02A74);
+    // Library data.
+    let other = Other(0x02B88);
 
     let source = &fixture("stack");
     let (a, b) = (number(-314_159, -5), number(1, -499));
-    let stack = [a.clone(), text("abc"), list.clone(), text(""), b.clone()];
+    let stack = [a.clone(), text("abc"), other.clone(), text(""), b.clone()];
     let left = run(source, "all", &[], &stack).stack;
-    let printed = "4 1E-499\n3 Ok(\"\")\n2 something else\n1 Ok(\"abc\")\n0 -3.14159\n";
+    let printed = "4 1E-499\n3 Ok(\"\")\n2 something else false\n1 Ok(\"abc\")\n0 -3.14159\n";
     assert_eq!(
         left,
         [b.clone(), text(""), text("abc"), a.clone(), text(printed)]
@@ -919,12 +922,12 @@ fn arguments(root: &Path, libs: &Path, opt_level: &str) {
     assert_eq!(run(source, "all", &[], &[]).stack, []);
 
     // Others keep what is not theirs.
-    let stack = [list.clone(), a.clone()];
+    let stack = [other.clone(), a.clone()];
     let numbers = [2, 1, 0].map(|n| number(n, 0));
-    let expected: Vec<_> = [list.clone()].into_iter().chain(numbers).collect();
+    let expected: Vec<_> = [other.clone()].into_iter().chain(numbers).collect();
     assert_eq!(run(source, "silent", &[], &stack).stack, expected);
 
-    let expected = |message: &str| [list.clone(), a.clone(), text(message)];
+    let expected = |message: &str| [other.clone(), a.clone(), text(message)];
     let left = run(source, "panic", &[], &stack).stack;
     let Some(Text(message)) = left.last() else {
         panic!("{left:?}");
@@ -958,12 +961,81 @@ fn arguments(root: &Path, libs: &Path, opt_level: &str) {
     };
     assert!(message.ends_with(b"the real number is too large"));
 
+    let example = |name: &str| root.join(format!("examples/stack/src/bin/{name}.rs"));
+    let bits = |mantissa, exponent| Real::new(mantissa, exponent).unwrap().to_bits();
+    let complex = Complex(bits(15, -1), bits(-2, 0));
+    let hex = |digits: &[u8]| Hex(digits.to_vec());
+    for (object, printed) in [
+        (complex.clone(), "(1.5,-2) "),
+        (hex(&[]), "0h "),
+        (hex(&[0xF, 1]), "1Fh "),
+        (hex(&[7; 16]), "7777777777777777h "),
+        (List(vec![number(25, -1)]), "[ 2.5 ] "),
+    ] {
+        let left = run(source, "types", &[], std::slice::from_ref(&object)).stack;
+        // Binary integers get all their digits.
+        let expected = match &object {
+            Hex(digits) => {
+                let mut digits = digits.clone();
+                digits.resize(16, 0);
+                Hex(digits)
+            }
+            other => other.clone(),
+        };
+        assert_eq!(left[0], expected);
+        assert_eq!(left.last(), Some(&text(printed)));
+    }
+    let inner = List(vec![text("xy"), number(-9, 0), List(vec![])]);
+    let elements = [
+        // These two are in ROM.
+        number(1, 0),
+        number(0, 0),
+        number(10, 0),
+        other.clone(),
+        // Not a binary integer.
+        hex(&[3; 20]),
+        inner.clone(),
+        complex.clone(),
+        hex(&[0xA; 16]),
+        text(""),
+    ];
+    let list = List(elements.to_vec());
+    let left = run(source, "types", &[], &[a.clone(), list.clone()]).stack;
+    let mut supported = elements[1..].to_vec();
+    supported.drain(2..4);
+    let digits: Vec<_> = (0..16).collect();
+    let mixed = vec![
+        text("abc"),
+        number(1, 0),
+        Complex(bits(1, 0), bits(-1, 0)),
+        hex(&digits),
+        List(supported),
+        List(vec![]),
+    ];
+    let printed = "[ 1 0 10 ? ? [ xy -9 [ ] ] (1.5,-2) AAAAAAAAAAAAAAAAh  ] ";
+    let expected = [
+        a.clone(),
+        list,
+        List(elements[1..].to_vec()),
+        number(1, 0),
+        List(mixed),
+        text(printed),
+    ];
+    assert_eq!(left, expected);
+    let left = run(
+        &example("sort"),
+        "sort",
+        &[],
+        &[List([3, 1, 20, -4, 1].map(|n| number(n, 0)).to_vec())],
+    );
+    let sorted = [-4, 1, 1, 3, 20].map(|n| number(n, 0));
+    assert_eq!(left.stack, [List(sorted.to_vec())]);
+
     // An argument, but not enough memory: the stack stays as it is.
     let much = "-Clink-arg=--stack=130000";
     let nothing = run(source, "silent", &[much], &stack);
     assert_eq!(nothing.outcome, hp48::Outcome::NoMemory);
 
-    let example = |name: &str| root.join(format!("examples/stack/src/bin/{name}.rs"));
     for (from, to) in [(0, 2), (2, 3), (89, 97), (9_999, 10_007)] {
         let left = run(&example("prime"), "prime", &[], &[number(from, 0)]).stack;
         assert_eq!(left, [number(to, 0)]);

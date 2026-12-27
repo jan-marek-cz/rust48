@@ -14,6 +14,7 @@ pub const GETPTR: u32 = 0x067D2;
 pub const POP_NUMBER: u32 = 0x06641;
 pub const GETTEMP: u32 = 0x039BE;
 pub const GPMEMERR: u32 = 0x065AA;
+pub const SKIPOB: u32 = 0x03019;
 
 /// Objects start with the address of their prolog.
 pub const DOCOL: u32 = 0x02D9D;
@@ -21,6 +22,9 @@ pub const DOCODE: u32 = 0x02DCC;
 pub const DOCSTR: u32 = 0x02A2C;
 pub const DOBINT: u32 = 0x02911;
 pub const DOREAL: u32 = 0x02933;
+pub const DOCMP: u32 = 0x02977;
+pub const DOHSTR: u32 = 0x02A4E;
+pub const DOLIST: u32 = 0x02A74;
 pub const SEMI: u32 = 0x0312B;
 /// The RPL command that collects garbage.
 pub const GARBAGE: u32 = 0x05F42;
@@ -99,6 +103,7 @@ pub fn object(sources: &[&str], memory: Memory) -> Result<Vec<u8>, String> {
             ("{ATTNFLG}", ADDR_ATTNFLG),
             ("{IRAM@}", IRAM),
             ("{GetTime++}", GET_TIME),
+            ("{SKIPOB}", SKIPOB),
         ],
     );
     let mut sources = sources.to_vec();

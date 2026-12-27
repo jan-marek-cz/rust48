@@ -15,6 +15,8 @@ them or from any emulator, and the documents themselves are not in this repo.
 | ["SX to GX"](https://www.hpcalc.org/hp48/docs/programming/sx2gx.txt), section on delay loops | the clock: what `GetTime++` returns and changes, and its return stack levels |
 | "48GX Entries (Modified)" and Donnelly's book, sections 11.2 to 11.6 | the stack: `DEPTH`, `POP#`, `GETPTR`, `GETTEMP`, `GPMEMERR`, how to drop objects, and when garbage collection moves programs |
 | RPLMAN, sections 3.1.4, 3.1.5 and 3.1.11 | format of binary integers, real numbers and strings |
+| RPLMAN, sections 3.1.7, 3.1.12 and 3.1.18 | format of complex numbers, hex strings (the user's binary integers) and lists |
+| "48GX Entries (Modified)" and "HP 48 Supported Entries" | `SKIPOB`, all prologs, and where ROM has the numbers from -9 to 9 |
 | Donnelly's book, section 11.11.3, and Jan Brittenson's example in "HP48SX Keyboard Input", appendix A | sleeping with `SHUTDN` until a key is pressed |
 | Donnelly's book, sections 10.1.5 and 10.2.7, and "ML-TIPS" for complements | decimal mode |
 | HP, ["HP48 RAM Entries"](https://www.hpcalc.org/hp48/programming/entries/ram_adr.zip) | how to find the variables for display and keys in every ROM version |

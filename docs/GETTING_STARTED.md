@@ -53,6 +53,9 @@ the end you see the calculator's stack:
 | --- | --- |
 | `--push 12` | puts a number on the stack first. Repeat it for more, level 1 last. |
 | `--push abc` | the same with a string |
+| `--push "(1,2)"` | the same with a complex number |
+| `--push "#1Fh"` | the same with a binary integer, always in base 16 |
+| `--push "{ 1 2 abc }"` | the same with a list, with spaces between its elements |
 | `18 17 45` | presses these keys, one after the other, and shows the display. Keys are counted from the top left: 1 is A, 45 is ON, 49 is +. |
 
 ## Write your program
@@ -80,13 +83,27 @@ fn main() {
 }
 ```
 
+`pop` returns an `Object`: `Real`, `Complex`, `Integer` (a binary integer like `#1Fh`),
+`Text`, `List` or `Other`. A list is an iterator over its elements. `push` takes the same
+types, and builds a list from any iterator:
+
+```rust
+stack::push((Real::from(1), Real::from(-2)));     // (1,-2)
+stack::push(0x1F_u64);                            // #1Fh
+stack::push(stack::list((1..=3).map(Real::from))); // { 1 2 3 }
+stack::push(stack::list([&1_u64 as &dyn stack::Value, &"abc"])); // different types
+```
+
+`push` returns `false` if there is no space left for the object, or if a list contains an
+`Object::Other`. A list from the stack can be pushed again as it is, whatever it contains.
+
 Keep the first two lines and `#[unsafe(no_mangle)]`. There is no `std`, so no `String`,
 `Vec` or files, but all of `core`: iterators, slices, `Option`, formatting.
 
 | In `hp48_rt` | For |
 | --- | --- |
 | `print!`, `println!` | text, which is a string on level 1 at the end |
-| `stack` | arguments and results: `pop`, `push`, `push_text`, `depth` |
+| `stack` | arguments and results: `pop`, `push`, `list`, `push_text`, `depth` |
 | `Real` | the calculator's numbers, with 12 digits: `+`, `-`, `*`, `/`, `sqrt`, comparisons, `to_int`, `mantissa` and `exponent` |
 | `keys` | the keyboard: `wait`, `next`, `is_down`, `Repeat` |
 | `screen` | pixels, rectangles, pictures and text on the display |
@@ -98,7 +115,7 @@ For the details, see the comments in `crates/hp48-rt/src`. The examples show mos
 | Example | Shows |
 | --- | --- |
 | `examples/hello` | text and a loop |
-| `examples/stack` | numbers and strings from the stack |
+| `examples/stack` | numbers, strings and lists from the stack |
 | `examples/draw` | display and keys |
 | `examples/checks` | panics, `exit`, larger calculations |
 

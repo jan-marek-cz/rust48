@@ -179,13 +179,17 @@ calculator yet.
   interrupt handler still does all the work. A key that arrives between the look at the
   queue and `SHUTDN` is not lost: the handler schedules an interrupt every 1/16 s
   while a key is down. `Repeat` and `time::pause` do not sleep.
-- `hp48_rt::stack`: arguments and results on the calculator's stack, real numbers and
-  strings. Programs that use it get a different loader and exit. RPL's `DEPTH` runs
+- `hp48_rt::stack`: arguments and results on the calculator's stack: real and
+  complex numbers, binary integers, strings and lists. Programs that use it get a different loader and exit. RPL's `DEPTH` runs
   before the program. Objects are only taken off the stack at the end, and not after a
   panic. Results wait in the output buffer as complete objects, and the exit code
   copies each into memory of its own. That needs the large string to stay where it is,
   so the loader first checks that there is so much memory that no garbage collection
   can happen. Without output, these programs leave no empty string.
+  In a list, an element is either an object or the address of one in ROM, which the
+  first 5 nibbles tell. ROM's `SKIPOB` finds the end of an object, so a list may
+  contain types that `Object` has no variant for. To build a list, its iterator runs
+  twice: first for the size, then to write the elements where they stay.
 - `hp48_rt::Real` holds the calculator's real numbers: 12 decimal digits. It converts
   to and from integers with a power of 10, prints, compares and computes. `+`, `-`, `*`,
   `/` and `sqrt` are routines of our own in the CPU's decimal mode, see `real.s`. Entries for

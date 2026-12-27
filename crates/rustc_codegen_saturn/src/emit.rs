@@ -2,10 +2,10 @@
 //!
 //! Register use: A and C hold operands, B is scratch, D is scratch that memory
 //! accesses destroy. R0 and R1 are scratch within one operation, R1 also within
-//! one memory access. R2 and R3 hold locals, and only calls change them. R4 stays
-//! unused, because no source says whether interrupts keep it. D1 is the stack
-//! pointer, and D0 points to other memory. P is 0 between operations. Values are
-//! zero-extended to 64 bits.
+//! one memory access. R2 and R3 hold locals, and only calls change them. Where
+//! they hold none, long copies use them, too. R4 stays unused, because no source
+//! says whether interrupts keep it. D1 is the stack pointer, and D0 points to
+//! other memory. P is 0 between operations. Values are zero-extended to 64 bits.
 //!
 //! The emitter remembers which values A and C hold, so that loading them again
 //! is free. All code goes through `op`, which forgets what an instruction
@@ -90,6 +90,8 @@ pub struct Emitter {
     /// The same, during the current statement.
     exposed_now: Vec<(i64, i64)>,
     pub spilled: BTreeSet<i64>,
+    /// How many of the registers for locals this function uses, the first ones.
+    pub homes: usize,
     labels: usize,
     /// The approximate size of the code in nibbles, for choosing between ways to
     /// write the same.
@@ -560,6 +562,8 @@ impl Emitter {
         let (Some(low), Some(high)) = (self.held(from, 4), self.held(from + 8, 4)) else {
             return false;
         };
+        // On the way to the first one, C may not be overwritten if it has the other.
+        self.c_free &= low != Reg::C;
         self.store(high, to + 8, 4);
         self.store(low, to, 4);
         true
@@ -581,14 +585,19 @@ impl Emitter {
             !self.store_halves(from, to, bytes)
         });
         let far = |(from, to, _): &(i64, i64, u64)| *to < VIRTUAL && (from - to).abs() > 16;
-        let batch = if copies.iter().all(far) { 6 } else { 2 };
+        let free = &["R0", "R1", "R3", "R2"][..4 - self.homes];
+        let batch = if copies.iter().all(far) {
+            free.len() + 2
+        } else {
+            2
+        };
         for batch in copies.chunks(batch) {
             let scratch = batch.len().saturating_sub(2);
             for (i, &(from, to, bytes)) in batch.iter().enumerate() {
                 let reg = if i == scratch + 1 { Reg::C } else { Reg::A };
                 self.load_frame(reg, from, bytes, to >= VIRTUAL);
                 if i < scratch {
-                    self.op(format_args!("R{i}=A"));
+                    self.op(format_args!("{}=A", free[i]));
                 }
             }
             for (i, &(_, to, bytes)) in batch.iter().enumerate().skip(scratch) {
@@ -598,7 +607,7 @@ impl Emitter {
             // In the opposite order, because D1 is at the last one's end now.
             for (i, &(_, to, bytes)) in batch.iter().enumerate().take(scratch).rev() {
                 self.c_free = true;
-                self.op(format_args!("A=R{i}"));
+                self.op(format_args!("A={}", free[i]));
                 self.store(Reg::A, to, bytes);
             }
         }

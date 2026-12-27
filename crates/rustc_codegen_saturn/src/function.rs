@@ -352,6 +352,7 @@ pub fn lower<'tcx>(
             fx.slots[*local] = *offset;
         }
         fx.moved.clear();
+        fx.out.homes = homes.iter().map(|(_, index)| index + 1).max().unwrap_or(0);
         for &(local, index) in &homes {
             if depths[local].is_some() {
                 fx.moved.push((local, fx.slots[local]));

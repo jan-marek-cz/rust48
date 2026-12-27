@@ -22,13 +22,7 @@ Only if a program needs it:
 
 - [ ] Functions like sine and logarithm, if a program needs them
 
-## 3. More types on the stack
-
-- [ ] Lists
-- [ ] Complex numbers
-- [ ] Binary integers
-
-## 4. Smaller and faster
+## 3. Smaller and faster
 
 - [ ] Shorter function entry and exit, fewer moves of D1, repeated code only once.
       A guess is 5 to 15 %.
@@ -38,7 +32,7 @@ Only if a program needs it:
 - [ ] Keep a program in memory only once while it runs. Now it is there twice, so about
       60 KB is the most that fits a 48G+.
 
-## 5. Safety and power
+## 4. Safety and power
 
 - [ ] Notice a stack overflow. Now it overwrites the output, then the program.
 - [ ] Sleep in `time::pause` and `Repeat`, not only in `keys::wait`.
