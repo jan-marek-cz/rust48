@@ -21,8 +21,115 @@ unsafe extern "C" {
     fn __hp48_show(pixels: *const u8, skip: u32, count: u32) -> u32;
     fn __hp48_clear(pixels: *mut u8);
     fn __hp48_fill(at: *mut u8, rows: u32, first: u32, last: u32, how: u32);
+    fn __hp48_picture(stretch: *mut Stretch);
+    fn __hp48_bars(at: *mut u8, bars: *const Bar, count: u32);
     fn __hp48_draw(at: *mut u8, rows: *const u8, count: u32, shift: u32);
     fn __hp48_text(at: *mut u8, shift: u32, font: *const u16, text: *const u8, count: u32) -> u32;
+}
+
+/// The height of the area that [`Screen::bars`] draws.
+pub const BARS_HEIGHT: i32 = 56;
+
+/// A vertical bar for [`Screen::bars`].
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Bar {
+    /// Rows above it, and as many below. Together with `pairs`, this always makes
+    /// `BARS_HEIGHT` rows.
+    space: u8,
+    /// Half the number of rows between the first and the last one.
+    pairs: u8,
+    pixels: u8,
+    unused: u8,
+}
+
+impl Bar {
+    /// `half` is half its height, from 1 to `BARS_HEIGHT / 2`. Its rows have the pixels
+    /// in `pattern`, one after the other. Only the lowest four bits of these count, and
+    /// the lowest is the leftmost pixel. The first and the last row are dark.
+    pub fn new(half: u32, pattern: [u8; 2]) -> Self {
+        const MAX: u32 = BARS_HEIGHT as u32 / 2;
+        let half = half.clamp(1, MAX) as u8;
+        let space = MAX as u8 - half;
+        // So that the patterns of all bars fit together.
+        let [first, second] = if space & 1 == 1 {
+            pattern
+        } else {
+            [pattern[1], pattern[0]]
+        };
+        Bar {
+            space,
+            pairs: half - 1,
+            pixels: first & 0xF | second << 4,
+            unused: 0,
+        }
+    }
+}
+
+/// A picture with 16 x 16 pixels for [`Screen::picture`], which are dark, light, or
+/// transparent.
+pub struct Picture {
+    /// Two bits for every pixel. The highest is whether the leftmost one is not
+    /// transparent, and the next one is whether it is dark.
+    rows: [u32; 16],
+}
+
+impl Picture {
+    /// Makes a picture from text: `#` is dark, `.` is light, and the rest is transparent.
+    pub const fn new(text: [&[u8; 16]; 16]) -> Self {
+        let mut rows = [0; 16];
+        let mut i = 0;
+        while i < 256 {
+            let bits = match text[i / 16][i % 16] {
+                b'#' => 3,
+                b'.' => 2,
+                _ => 0,
+            };
+            rows[i / 16] |= bits << (30 - 2 * (i % 16));
+            i += 1;
+        }
+        Picture { rows }
+    }
+
+    /// The same with a light border, where there is room. Then it stands out from what is
+    /// behind it.
+    pub const fn with_border(self) -> Self {
+        const COVERS: u32 = 0xAAAA_AAAA;
+        let mut rows = self.rows;
+        let mut i = 0;
+        while i < 16 {
+            let covers = self.rows[i] & COVERS;
+            rows[i] |= covers << 2 | covers >> 2;
+            if i > 0 {
+                rows[i] |= self.rows[i - 1] & COVERS;
+            }
+            if i < 15 {
+                rows[i] |= self.rows[i + 1] & COVERS;
+            }
+            i += 1;
+        }
+        Picture { rows }
+    }
+}
+
+/// How to draw a `Picture`, for the assembly code.
+#[repr(C)]
+struct Stretch {
+    at: *mut u8,
+    rows: *const [u32; 16],
+    size: u32,
+    /// How many columns of pixels are to the left of `at`.
+    skip_x: u32,
+    /// The column of pixels where it starts otherwise.
+    first: u32,
+    strips: u32,
+    /// How many rows of pixels are above `at`.
+    skip_y: u32,
+    /// How many there are from `at` on.
+    lines: u32,
+    left: u32,
+    drawn: u32,
+    columns: [u64; 16],
 }
 
 /// A picture that fills the display. (0, 0) is the pixel at the top left. What is
@@ -119,6 +226,66 @@ impl Screen {
                 __hp48_fill(at, rows, first, last, how);
             }
             x = end;
+        }
+    }
+
+    /// Fills the first `BARS_HEIGHT` rows with up to 32 bars, which are 4 pixels wide and
+    /// have their middle in the middle of these rows. What is above and below them
+    /// becomes light. This is much faster than a rectangle for each.
+    pub fn bars(&mut self, bars: &[Bar]) {
+        let count = bars.len().min(32) as u32;
+        if count > 0 {
+            // SAFETY: 32 bars are 16 bytes wide, and each has `BARS_HEIGHT` rows.
+            unsafe { __hp48_bars(self.pixels.as_mut_ptr(), bars.as_ptr(), count) }
+        }
+    }
+
+    /// Draws a picture that is stretched to `size` x `size` pixels, up to 512, into the
+    /// area for [`Screen::bars`]. Every bit in `strips` is for 4 columns of pixels there,
+    /// the lowest for the leftmost ones. Where it is 0, something hides the picture.
+    /// Returns whether something of it may be visible.
+    pub fn picture(&mut self, picture: &Picture, x: i32, y: i32, size: u32, strips: u32) -> bool {
+        const AREA: i32 = 128;
+        const NONE: i32 = -512;
+        let size = size.min(512);
+        // Not so far away that the sums below overflow.
+        let (x, y) = (x.max(NONE), y.max(NONE));
+        if x >= AREA || y >= BARS_HEIGHT {
+            return false;
+        }
+        let end = x + size as i32;
+        if end <= 0 || y + size as i32 <= 0 {
+            return false;
+        }
+        let first = x.max(0);
+        let top = y.max(0);
+        let mut any = false;
+        // 8 bytes at a time. Usually, that is enough. The 8 bytes must be in the row.
+        let mut start = (first & !7).min(72);
+        loop {
+            // SAFETY: the rows from `top` on are there, and 8 bytes from `start` on.
+            let at = unsafe { self.pixels.as_mut_ptr().add(index(start, top)) };
+            let mut stretch = Stretch {
+                at,
+                rows: &picture.rows,
+                size,
+                skip_x: (start - x).max(0) as u32,
+                first: (x - start).max(0) as u32,
+                strips: strips >> (start >> 2),
+                skip_y: (top - y) as u32,
+                lines: (BARS_HEIGHT - top) as u32,
+                left: 16,
+                drawn: 0,
+                columns: [0; 16],
+            };
+            // SAFETY: `lines` keeps it in the picture, and `strips` ends where its rows do.
+            unsafe { __hp48_picture(&mut stretch) }
+            any |= stretch.drawn != 0;
+            start += 64;
+            if start >= end.min(AREA) {
+                return any;
+            }
+            start = start.min(72);
         }
     }
 

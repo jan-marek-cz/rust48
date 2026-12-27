@@ -487,6 +487,344 @@ sooner:
  D1=D1- 8
  RTN
 *
+* fn __hp48_picture(stretch: *mut Stretch)
+* Draws a picture with 16 x 16 pixels, stretched to `size` x `size`. See `Stretch` in
+* hp48-rt. The offsets of its fields, in nibbles: at 0, rows 8, size 16, skip_x 24,
+* first 32, strips 40, skip_y 48, lines 56, left 64, drawn 72, columns 80. When the
+* columns are done, `skip_x` is used for the height of a row, and `first` for what is
+* left of a pixel from the rows above, in 1/16.
+.global __hp48_picture
+ CD1EX
+ R0=C
+ D1=C
+ D1=D1- 8
+ C=DAT1 A
+ C=C+C A
+ R1=C
+ D1=C
+* Addresses of nibbles.
+ C=DAT1 A
+ C=C+C A
+ DAT1=C A
+ D1=D1+ 8
+ C=DAT1 A
+ C=C+C A
+ DAT1=C A
+* One nibble for each strip that is visible.
+ D1=D1+ 16
+ D1=D1+ 16
+ A=0 W
+ A=A-1 S
+ A=DAT1 A
+ C=0 W
+ LC(1) #F
+ B=C A
+ C=0 A
+ P= 3
+strip:
+ CSL W
+ A=A+A WP
+ GONC hidden
+ C=C!B A
+hidden:
+ A=A-1 S
+ GONC strip
+ P= 0
+ R4=C
+* A: the size, in 1/16 of the nibble 3, B: so many pixels are due, and the highest nibble
+* counts the columns, C: the current pixel, D: the column, D0: pixels until the first one
+ D1=D1- 8
+ A=DAT1 A
+ D1=D1- 8
+ C=DAT1 A
+ C=C-1 A
+ D0=C
+ C=0 W
+ GONC started
+ C=C+1 A
+start:
+ A=A-1 A
+ GOC started
+ C=C+C W
+ GONC start
+started:
+ D1=D1- 8
+ A=0 W
+ A=DAT1 A
+ ASL W
+ ASL W
+ B=0 W
+ B=B-1 S
+ D1=D1+ 16
+ D1=D1+ 16
+ D1=D1+ 16
+ D1=D1+ 16
+ P= 14
+stretch:
+ D=0 W
+ B=B+A WP
+due:
+ B=B-1 M
+ GOC stretched
+ D=D!C W
+ C=C+C W
+ D0=D0- 1
+ GONC due
+ C=0 W
+ C=C+1 A
+ GONC due
+stretched:
+ B=B+1 M
+ CDEX W
+ DAT1=C W
+ CDEX W
+ D1=D1+ 16
+ B=B-1 S
+ GONC stretch
+ P= 0
+ C=R1
+ D1=C
+ D1=D1+ 16
+ D1=D1+ 16
+ C=0 W
+ DAT1=C 8
+row:
+* How high it is.
+ C=R1
+ D1=C
+ D1=D1+ 16
+ A=DAT1 A
+ D1=D1+ 16
+ C=DAT1 A
+ C=C+A A
+ DAT1=C 1
+ CSR A
+* Without what is above the view
+ D1=D1+ 16
+ A=DAT1 A
+ ?C>=A A
+ GOYES reaches
+ A=A-C A
+ C=0 A
+ GONC skipped
+reaches:
+ C=C-A A
+ A=0 A
+skipped:
+ DAT1=A A
+* and below it.
+ D1=D1+ 8
+ A=DAT1 A
+ ?C<=A A
+ GOYES fits
+ C=A A
+fits:
+ A=A-C A
+ DAT1=A A
+ D1=D1- 16
+ D1=D1- 16
+ DAT1=C A
+ D=C A
+ D1=D1- 16
+ C=DAT1 A
+ D0=C
+ D0=D0+ 8
+ CD0EX
+ DAT1=C A
+ ?D#0 A
+ GOYES compose
+ GOTO done
+compose:
+ A=0 W
+* The highest nibble counts the columns.
+ A=A-1 S
+ A=DAT0 8
+ D1=D1+ 16
+ D1=D1+ 16
+ D1=D1+ 16
+ D1=D1+ 16
+ D1=D1+ 8
+* What it covers, and what is dark
+ B=0 W
+ C=0 W
+ D=C W
+ P= 7
+column:
+ A=A+A WP
+ GONC through
+ C=DAT1 W
+ B=B!C W
+ A=A+A WP
+ GONC next
+ D=D!C W
+ GOC next
+through:
+ A=A+A WP
+next:
+ D1=D1+ 16
+ A=A-1 S
+ GONC column
+ P= 0
+ C=R1
+ D1=C
+ C=R4
+ B=B&C W
+ D=D&C W
+ C=DAT1 A
+ D0=C
+ D1=D1+ 16
+ D1=D1+ 8
+ ?B=0 W
+ GOYES nothing
+ C=0 A
+ C=C+1 A
+ D1=D1+ 16
+ D1=D1+ 16
+ D1=D1+ 16
+ DAT1=C A
+ D1=D1- 16
+ D1=D1- 16
+ D1=D1- 16
+nothing:
+* C: what to keep, B: what is dark, D: the height
+ C=B W
+ C=-C-1 W
+ CDEX W
+ B=C W
+ C=DAT1 A
+ C=C-1 A
+ CDEX W
+pixels:
+ A=DAT0 W
+ A=A&C W
+ A=A!B W
+ DAT0=A W
+ D0=D0+ 16
+ D0=D0+ 16
+ D0=D0+ 2
+ D=D-1 A
+ GONC pixels
+ C=R1
+ D1=C
+ CD0EX
+ DAT1=C A
+done:
+ C=R1
+ D1=C
+ D1=D1+ 16
+ D1=D1+ 16
+ D1=D1+ 16
+ D1=D1+ 8
+ A=DAT1 A
+ ?A=0 A
+ GOYES complete
+ D1=D1+ 8
+ A=DAT1 A
+ A=A-1 A
+ DAT1=A A
+ ?A=0 A
+ GOYES complete
+ GOTO row
+complete:
+ C=R0
+ D1=C
+ RTN
+*
+* fn __hp48_bars(at: *mut u8, bars: *const u8, count: u32)
+* Draws at least one bar, each 4 pixels wide and one nibble after the other. A bar has 4
+* bytes: how many rows are light above it and also below it, how many pairs of rows are
+* inside, the pixels of the first row of each pair in the low nibble and of the second
+* one in the high nibble, and an unused byte. The rows at both ends of it are dark. The
+* rows of the picture are 17 bytes long.
+.global __hp48_bars
+ CD1EX
+ R0=C
+ D1=C
+ D1=D1- 8
+ A=DAT1 A
+ A=A+A A
+ R1=A
+ D1=D1- 16
+ C=DAT1 A
+ C=C-1 A
+ D=C A
+ D1=D1+ 8
+ C=DAT1 A
+ C=C+C A
+ D1=C
+bar:
+ C=R1
+ D0=C
+ C=C+1 A
+ R1=C
+ A=DAT1 B
+ B=A B
+ C=0 A
+ B=B-1 B
+ GOC top
+above:
+ DAT0=C 1
+ D0=D0+ 16
+ D0=D0+ 16
+ D0=D0+ 2
+ B=B-1 B
+ GONC above
+top:
+ LC(1) #F
+ DAT0=C 1
+ D0=D0+ 16
+ D0=D0+ 16
+ D0=D0+ 2
+ D1=D1+ 2
+ A=DAT1 B
+ B=A B
+ D1=D1+ 2
+ A=0 A
+ A=DAT1 B
+ C=A A
+ CSR A
+ B=B-1 B
+ GOC bottom
+pair:
+ DAT0=A 1
+ D0=D0+ 16
+ D0=D0+ 16
+ D0=D0+ 2
+ DAT0=C 1
+ D0=D0+ 16
+ D0=D0+ 16
+ D0=D0+ 2
+ B=B-1 B
+ GONC pair
+bottom:
+ LC(1) #F
+ DAT0=C 1
+ D0=D0+ 16
+ D0=D0+ 16
+ D0=D0+ 2
+ D1=D1- 4
+ A=DAT1 B
+ D1=D1+ 8
+ B=A B
+ C=0 A
+ B=B-1 B
+ GOC below
+under:
+ DAT0=C 1
+ D0=D0+ 16
+ D0=D0+ 16
+ D0=D0+ 2
+ B=B-1 B
+ GONC under
+below:
+ D=D-1 A
+ GOC barred
+ GOTO bar
+barred:
+ C=R0
+ D1=C
+ RTN
+*
 * fn __hp48_draw(at: *mut u8, rows: *const u8, count: u32, shift: u32)
 * Sets bits in `count` rows of a picture, but at least in one. The rows are 17 bytes
 * long, `at` is in the first one, and in each, this changes two bytes. Every byte in

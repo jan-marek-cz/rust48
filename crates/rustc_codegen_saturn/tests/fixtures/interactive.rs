@@ -7,7 +7,7 @@ use core::fmt::Write;
 use core::hint::black_box as b;
 use hp48_rt::keys::{self, Key};
 use hp48_rt::println;
-use hp48_rt::screen::Screen;
+use hp48_rt::screen::{Bar, Picture, Screen};
 
 #[cfg(case = "drawing")]
 #[unsafe(no_mangle)]
@@ -15,6 +15,18 @@ fn main() {
     let mut screen = Screen::new();
     include!("drawing.in");
     assert!(b(&screen).is_set(130, 63) && !screen.is_set(12, 40) && !screen.is_set(131, 5));
+    screen.show();
+}
+
+#[cfg(case = "view")]
+#[unsafe(no_mangle)]
+fn main() {
+    let mut screen = Screen::new();
+    const { assert!(size_of::<Screen>() == 17 * 64) }
+    // SAFETY: that is all it contains.
+    let bytes = |screen: &Screen| unsafe { &*(&raw const *screen).cast::<[u8; 17 * 64]>() };
+    let report = |sum: u32| println!("{sum:x}");
+    include!("view.in");
     screen.show();
 }
 
