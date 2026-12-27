@@ -70,10 +70,7 @@ fn main() {
 }
 ```
 
-![The stack before, with 1, 2.5, -3 and 10, and after, with 2.625](docs/images/average.png)
-
-This is a drawing of the stack with the simulator's result. The calculator shows it in its
-own font.
+With `1`, `2.5`, `-3` and `10` on the stack, it leaves `2.625`.
 
 Forms and dialogs are ready to use. [`examples/form`](examples/form/src/main.rs)
 calculates the payments for a loan:
